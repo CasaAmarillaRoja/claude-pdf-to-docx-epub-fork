@@ -1,5 +1,5 @@
 ---
-name: pdf-to-docx-epub
+name: claude-pdf-to-docx-epub
 description: Convert book-length PDFs (monographs, edited volumes, scholarly books), including scans and two-page spreads, into an editable Word DOCX with real footnotes and a reflowable EPUB 3 with pop-up footnotes, preserving headings, chapter authors, block quotations, italics and small caps, figures, bibliography and index. Use for PDF-to-DOCX, PDF-to-EPUB, DOCX-to-EPUB with working notes, or a complete PDF book conversion.
 compatibility: macOS or Linux with Python 3.9+ (standard library only), Pandoc 3.x, and Poppler (pdftohtml, pdftotext, pdftoppm). Scanned books also need ImageMagick and Tesseract, and read best on macOS, which adds Apple Vision and the system spell checker. Optional - epubcheck, Calibre, LibreOffice, mutool or qpdf for booklets.
 metadata:

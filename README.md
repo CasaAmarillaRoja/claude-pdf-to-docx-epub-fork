@@ -21,8 +21,7 @@ HTML.
 git clone https://github.com/DuckTapeKiller/claude-pdf-to-docx-epub.git ~/.claude/skills/claude-pdf-to-docx-epub
 ```
 
-The folder is called `claude-pdf-to-docx-epub`, like the repository; the skill is
-`pdf-to-docx-epub`. `SKILL.md` has the complete workflow, and its commands use that folder path.
+The folder, the repository and the skill are all called `claude-pdf-to-docx-epub`. `SKILL.md` has the complete workflow, and its commands use that folder path.
 
 ## Use
 
