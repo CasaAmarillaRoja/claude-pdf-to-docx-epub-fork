@@ -81,7 +81,8 @@ running heads and chapter openings look. Note the book's language: set it in the
 
 ## 1b. Scanned books
 
-`scan_to_pdf.py` rebuilds the book from the page images: it splits two-page spreads at the
+`scan_to_pdf.py` rebuilds the book from the page images: it turns pages scanned sideways or
+upside down upright (Tesseract's orientation check), splits two-page spreads at the
 gutter, straightens each page, reads it with two engines (Apple Vision and Tesseract), votes
 word by word with the old text layer and the spell checker as tie-breakers, and takes from
 the pixels what no engine reports: note rules, raised markers, type sizes, italics, figures
@@ -100,6 +101,11 @@ Then work through the summary it prints:
 
 1. **Engines.** The first line must say `tesseract + vision`. `tesseract ONLY` or `no spell
    checker` means nothing could catch most misreadings: say so in the final response.
+   `read by tesseract ONLY, vision hung or failed` names pages Vision could not read even one
+   at a time (a batch that hangs is stopped and retried page by page): they have no second
+   reading, so audit them (step 6) and name them in the final response. `pages turned
+   upright` lists the pages the orientation check turned: look at one in `scan/pages/`. A
+   page with too little text to judge is left as scanned.
 2. **Sheets.** Read every sheet in `scan/review/` with the Read tool. Each crop is labelled
    `number: first reading | second reading | old text`, or `(numeral)`, `(volume?)`,
    `(unvouched)` or `(no engine)`. The labels are hints; the crop decides. For each crop whose
@@ -130,7 +136,7 @@ Then work through the summary it prints:
 `book.searchable.pdf` in the same folder (or `--out`) has the page images under the corrected
 text, one book page per PDF page. Give it to the user as well.
 
-Not handled: pages scanned sideways, booklets in imposition order, and tables, which come out
+Not handled: booklets in imposition order, and tables, which come out
 as lines of text as in section 4. Report anything left open.
 
 ## 2. Reconstruct the HTML

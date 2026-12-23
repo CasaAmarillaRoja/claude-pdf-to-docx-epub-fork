@@ -45,7 +45,7 @@ book.html ─ pandoc ─> raw.epub ─ polish_epub.py ─> book.epub  ─ valida
 
 | Script | Purpose |
 |---|---|
-| `scripts/scan_to_pdf.py` | For scans: splits two-page spreads, straightens the pages, reads them with Apple Vision and Tesseract, votes word by word, takes note markers, type sizes, italics and figures from the pixels, and writes a PDF the other scripts can read, plus sheets of what is still in doubt. |
+| `scripts/scan_to_pdf.py` | For scans: turns sideways and upside-down pages upright, splits two-page spreads, straightens the pages, reads them with Apple Vision and Tesseract (a page Vision hangs on is left to Tesseract and named), votes word by word, takes note markers, type sizes, italics and figures from the pixels, and writes a PDF the other scripts can read, plus sheets of what is still in doubt. |
 | `scripts/vision_ocr.swift`, `scripts/spell_check.swift` | Its helpers on macOS, built on first use. |
 | `scripts/pdf_to_html.py` | Reconstructs semantic HTML from the PDF and writes a JSON report of every decision to review (garbled fonts, removed running heads, headings, bookmarks, notes, hyphenation, tables). |
 | `scripts/repair_text_layer.py` | Corrects fonts whose Unicode map contradicts their glyph names (wrong case, small caps) in a copy of the PDF; run automatically by `pdf_to_html.py`. |

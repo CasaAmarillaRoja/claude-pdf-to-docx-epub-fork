@@ -5,8 +5,10 @@ A scan gives pdf_to_html.py nothing to work with: one font, no type sizes, no it
 note markers misread as junk, and often a poor text layer. This script replaces all of
 that, working from the page images:
 
+  turn     pages scanned sideways or upside down, by Tesseract's orientation check
   split    one image per book page, cutting two-page spreads at the blank gutter; straighten
-  read     two independent engines: Apple Vision (macOS) and Tesseract
+  read     two independent engines: Apple Vision (macOS) and Tesseract; a page Vision
+           hangs or fails on is left to Tesseract and named in the summary
   vote     word by word; the PDF's old text layer and the spell checker settle disagreements
   measure  from the pixels: note rules, raised markers, type sizes, italics, figures,
            rules standing for a repeated author, and any ink no engine read
@@ -251,6 +253,37 @@ def straighten(job: tuple[str, dict]) -> tuple[str, float]:
     return m['stem'], round(angle, 2)
 
 
+# Pages scanned sideways or upside down. Tesseract's orientation model (osd) says how far
+# to turn each page; only a confident answer is acted on, because turning an upright page
+# would ruin it. Clean text scores about 28 to 30; a page with too little text gives no
+# answer at all and is left alone.
+ROTATE_MIN_CONFIDENCE = 10.0
+
+
+def detect_rotation(job: tuple[str, int]) -> tuple[int, float]:
+    """(degrees clockwise that make the page upright, confidence); (0, 0) when unsure."""
+    path, dpi = job
+    done = subprocess.run(['tesseract', path, '-', '--psm', '0', '--dpi', str(dpi or 300)], capture_output=True,
+                          text=True, errors='replace', env=dict(os.environ, OMP_THREAD_LIMIT='1'))
+    rot = re.search(r'Rotate:\s*(\d+)', done.stdout)
+    conf = re.search(r'Orientation confidence:\s*([\d.]+)', done.stdout)
+    return (int(rot[1]), float(conf[1])) if rot and conf else (0, 0.0)
+
+
+def orient(images: dict[int, Path], bilevel: dict[int, bool], dpi: dict[int, int]) -> dict[int, int]:
+    """Turn sideways and upside-down scans upright, before the spread split measures them:
+    a portrait page lying on its side is wider than tall and would be cut as a spread."""
+    jobs = [(str(p), dpi.get(i, 300)) for i, p in images.items()]
+    with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
+        found = list(ex.map(detect_rotation, jobs))
+    turned: dict[int, int] = {}
+    for (i, png), (rot, conf) in zip(images.items(), found):
+        if rot and conf >= ROTATE_MIN_CONFIDENCE:
+            subprocess.run(['magick', str(png), '-rotate', str(rot)] + ([] if bilevel.get(i) else ['-quality', '92']) + [str(png)], check=True)
+            turned[i] = rot
+    return turned
+
+
 def stage_split(pdf: Path, work: Path, only: set[int]) -> tuple[list[dict], float]:
     """With --only, just those PDF pages are prepared, so a trial costs what the trial reads."""
     path = work / 'manifest.json'
@@ -261,11 +294,12 @@ def stage_split(pdf: Path, work: Path, only: set[int]) -> tuple[list[dict], floa
             sys.exit(f'{work} holds the work of another PDF: use a new --work folder')
         if set(saved.get('only') or []) == only or not saved.get('only'):
             return saved['pages'], saved['unit']
-    images, bilevel, _ = extract_images(pdf, work)
+    images, bilevel, dpi = extract_images(pdf, work)
     if only:
         images = {i: p for i, p in enumerate(images, 1) if i in only}
     else:
         images = dict(enumerate(images, 1))
+    turned = orient(images, bilevel, dpi)
     (work / 'pages').mkdir(exist_ok=True)
     (work / 'bw').mkdir(exist_ok=True)
     jobs = [(str(p), bilevel.get(i, False)) for i, p in images.items()]
@@ -301,7 +335,8 @@ def stage_split(pdf: Path, work: Path, only: set[int]) -> tuple[list[dict], floa
         for side, x0, cw, ink in (('L', 0, mid, inf['left']), ('R', mid, w - mid, inf['right'])):
             if ink >= w * h * 2e-5:     # otherwise a blank half
                 cuts.append((i, png, side, x0, cw, inf))
-    manifest = [dict(stem=f'{i:04d}{side}', pdf=i, side=side, w=cw, h=inf['h'], x0=x0, src_w=inf['w'], bilevel=bilevel.get(i, False))
+    manifest = [dict(stem=f'{i:04d}{side}', pdf=i, side=side, w=cw, h=inf['h'], x0=x0, src_w=inf['w'], bilevel=bilevel.get(i, False),
+                     rotated=turned.get(i, 0))
                 for i, png, side, x0, cw, inf in cuts]
 
     def cut(job: tuple) -> None:
@@ -338,7 +373,41 @@ def helper(work: Path, name: str) -> Path | None:
     return exe if done.returncode == 0 else None
 
 
-def stage_read(work: Path, manifest: list[dict], lang_t: str, lang_v: str, use_vision: bool) -> bool:
+# Apple Vision reads 40 pages per process. A batch can hang for good (it did on a whole book
+# in November 2026), so each batch has a time limit; a batch that hangs or fails is read again
+# one page at a time, and a page that still cannot be read is left to Tesseract alone, which
+# the vote already handles as a page Vision saw nothing on.
+VISION_BATCH = 40
+VISION_SECONDS_PER_PAGE = 30     # a page normally takes a few seconds
+VISION_SECONDS_START = 60        # starting the helper and loading the model
+VISION_SECONDS_ALONE = 120
+
+
+def run_vision(vision: Path, dv: Path, lang_v: str, todo: list[str]) -> list[str]:
+    """Read the pages with Vision; return the stems of the pages it could not read."""
+    missed = []
+    for i in range(0, len(todo), VISION_BATCH):
+        batch = todo[i:i + VISION_BATCH]
+        try:
+            subprocess.run([str(vision), str(dv), lang_v] + batch, check=True, capture_output=True,
+                           timeout=VISION_SECONDS_START + VISION_SECONDS_PER_PAGE * len(batch))
+            continue
+        except subprocess.TimeoutExpired:
+            sys.stderr.write(f'  vision: a batch of {len(batch)} pages hung; reading them one at a time\n')
+        except subprocess.CalledProcessError:
+            sys.stderr.write(f'  vision: a batch of {len(batch)} pages failed; reading them one at a time\n')
+        for page in batch:
+            stem = Path(page).stem
+            if (dv / f'{stem}.jsonl').exists():      # read before the batch stopped
+                continue
+            try:
+                subprocess.run([str(vision), str(dv), lang_v, page], check=True, capture_output=True, timeout=VISION_SECONDS_ALONE)
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+                missed.append(stem)
+    return missed
+
+
+def stage_read(work: Path, manifest: list[dict], lang_t: str, lang_v: str, use_vision: bool) -> tuple[bool, list[str]]:
     missing = [lang for lang in lang_t.split('+')
                if lang not in subprocess.run(['tesseract', '--list-langs'], capture_output=True, text=True).stdout.split()]
     if missing:
@@ -356,11 +425,11 @@ def stage_read(work: Path, manifest: list[dict], lang_t: str, lang_v: str, use_v
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
         list(ex.map(read_page, manifest))
     vision = helper(work, 'vision_ocr') if use_vision else None
+    missed: list[str] = []
     if vision:
         todo = [str(page_file(work, m['stem'])) for m in manifest if not (dv / f"{m['stem']}.jsonl").exists()]
-        for i in range(0, len(todo), 40):
-            subprocess.run([str(vision), str(dv), lang_v] + todo[i:i + 40], check=True, capture_output=True)
-    return vision is not None
+        missed = run_vision(vision, dv, lang_v, todo)
+    return vision is not None, missed
 
 
 def read_tesseract(path: Path) -> list[dict]:
@@ -441,6 +510,8 @@ def stage_old_layer(pdf: Path, work: Path) -> dict:
 
 def old_words(old: dict, m: dict, box) -> str:
     """The old layer's words over a box given in this page image's pixels."""
+    if m.get('rotated'):
+        return ''       # its positions belong to the page as scanned, not as turned upright
     page = old.get(str(m['pdf']))
     if not page or not page['words'] or not page['width']:
         return ''
@@ -1641,7 +1712,8 @@ def main() -> None:
     set_unit(unit)
     skip = {int(x) for x in args.skip.split(',') if x}
     manifest = [m for m in manifest if m['pdf'] not in skip and (not keep or m['pdf'] in keep)]
-    has_vision = stage_read(work, manifest, lang_t, lang_v, not args.no_vision)
+    has_vision, vision_missed = stage_read(work, manifest, lang_t, lang_v, not args.no_vision)
+    turned = sorted({(m['pdf'], m['rotated']) for m in manifest if m.get('rotated')})
     old = stage_old_layer(args.pdf, work)
     speller = Speller(work, lang_s, not args.no_spell)
     book, stats, flagged = stage_vote(work, manifest, old, speller)
@@ -1670,7 +1742,8 @@ def main() -> None:
     suggest_config(work, manifest, pages, offsets, sizes, args.lang)
     capitals = write_page_map(work, manifest, pages)
     (work / 'report.json').write_text(json.dumps(dict(
-        pages=len(manifest), unit=unit, vision=has_vision, spell=bool(speller.exe), sizes=sizes, stats=dict(stats), review_items=len(items),
+        pages=len(manifest), unit=unit, vision=has_vision, vision_missed=vision_missed, turned=turned,
+        spell=bool(speller.exe), sizes=sizes, stats=dict(stats), review_items=len(items),
         problems=problems, figures=figures, lines_in_capitals=capitals), ensure_ascii=False, indent=1, default=str))
     if args.audit:
         write_audit(work, manifest, text_pdf, args.audit, args.seed)
@@ -1680,6 +1753,10 @@ def main() -> None:
     print(f'{len(manifest)} book pages, x-height {unit * 15:.0f} px; engines: tesseract' + (' + vision' if has_vision else ' ONLY')
           + ('' if old and any(p['words'] for p in old.values()) else '; no old text layer')
           + ('' if speller.exe else '; no spell checker'))
+    if vision_missed:
+        print(f'  read by tesseract ONLY, vision hung or failed: {len(vision_missed)} pages: {", ".join(vision_missed[:40])}')
+    if turned:
+        print(f'  pages turned upright: {len(turned)}: ' + ', '.join(f'{p} ({r} degrees)' for p, r in turned[:40]))
     print(f"  words: {stats['agreed']} agreed, {disagreed} disagreed")
     print(f"  pages where markers = notes: {stats['pages with notes: markers = notes']} of {total}")
     for key in ('markers placed', 'note numbers corrected from the sequence', 'note numbers restored', 'raised shapes rejected after reading them',
