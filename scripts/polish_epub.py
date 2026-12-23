@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Polish a Pandoc EPUB 3 so that its notes work in every reading system.
 
-Pandoc marks note references with epub:type="noteref" and notes with
-<aside epub:type="footnote">, which Apple Books, Kobo, Kindle and Thorium
-show as pop-ups.  This pass makes the result robust everywhere:
+Pandoc marks note references with epub:type="noteref" and leaves the notes at
+the end of every chapter file as <aside epub:type="footnote">.  This pass puts
+them where a reader expects them and makes the result robust everywhere:
 
+* all the notes of the book go into one section at its end, "Notes" in the
+  language of the book, under the name of each chapter; the table of contents
+  lists it.  Each is a <div epub:type="footnote">: Apple Books, Kobo and Thorium
+  still show it as a pop-up, and Apple Books hides an <aside> on the page;
 * each note reference is wrapped in <sup> and carries role="doc-noteref";
 * each note starts with its label linked back to the reference
   (Pandoc 3.9 and later emit neither the number nor the back link, which
@@ -21,8 +25,8 @@ show as pop-ups.  This pass makes the result robust everywhere:
   ("capítulo-1"), become plain ones, with every link to them;
 * images in the printer's colours (CMYK), which some readers cannot show, are
   converted to RGB; an empty stylesheet is taken out;
-* a chapter file too long for older readers (Calibre's limit is 260 KB) goes on
-  in a second file, broken between two paragraphs, with its notes and links.
+* a file too long for older readers (Calibre's limit is 260 KB) goes on in a
+  second file, broken between two paragraphs or two notes, with its links.
 
 Only Pandoc's own, regular markup is edited, and every changed file is
 re-parsed as XML before the EPUB is written.  mimetype stays the first,
@@ -179,8 +183,8 @@ FILE_LIMIT = 240 * 1024
 
 
 def split_document(name: str, text: str, taken: set[str], limit: int = FILE_LIMIT) -> list[tuple[str, str]]:
-    """One long chapter file as several: [(file name, text)]. The breaks fall between blocks (never
-    right after a heading), each part keeps the sections around it and gets the notes it refers to.
+    """One long file as several: [(file name, text)]. The breaks fall between blocks (never right
+    after a heading or inside a note) and each part keeps the sections around it.
     taken: the file names already in the book."""
     if len(text.encode('utf-8')) <= limit or re.search(r'<(?:\w+:)?(?:foreignObject|annotation-xml)\b', text):
         return [(name, text)]
@@ -190,24 +194,13 @@ def split_document(name: str, text: str, taken: set[str], limit: int = FILE_LIMI
     size = lambda el: len(ET.tostring(el, encoding='utf-8'))
     root = ET.fromstring(text.encode('utf-8'))
     body = root.find(f'{{{XHTML}}}body')
-    notes_box, notes = None, {}
-    for holder in root.iter():
-        for child in list(holder):
-            if tag(child) == 'section' and {'footnotes', 'endnotes'} & set((child.get(f'{{{OPS}}}type') or '').split()):
-                if notes_box is not None:
-                    return [(name, text)]
-                notes_box = child
-                notes = {a.get('id'): a for a in child if a.get('id')}
-                holder.remove(child)
-    if notes_box is None and any(tag(a) == 'aside' for a in root.iter()):
-        return [(name, text)]       # not Pandoc's own layout: left alone
-
     # the blocks in order, each with the sections it stands in
     blocks: list[tuple[list[ET.Element], ET.Element]] = []
 
     def walk(el: ET.Element, around: list[ET.Element]) -> None:
         for child in el:
-            if tag(child) in ('section', 'div') and size(child) > limit // 4 and not (child.text or '').strip() \
+            if tag(child) in ('section', 'div') and child.get(f'{{{OPS}}}type') != 'footnote' \
+                    and size(child) > limit // 4 and not (child.text or '').strip() \
                     and not any((c.tail or '').strip() for c in child) and any(tag(c) not in ('span', 'a') for c in child):
                 walk(child, around + [child])
             else:
@@ -223,11 +216,7 @@ def split_document(name: str, text: str, taken: set[str], limit: int = FILE_LIMI
         return tag(el) in ('section', 'div', 'header') and len(el) > 0 and not (el.text or '').strip() \
             and all(leads(c) and not (c.tail or '').strip() for c in el)
 
-    weights = []
-    for _, el in blocks:
-        cited = {unquote(a.get('href')[1:]) for a in el.iter(f'{{{XHTML}}}a') if (a.get('href') or '').startswith('#')}
-        weights.append(size(el) + sum(size(notes[i]) for i in cited if i in notes))
-
+    weights = [size(el) for _, el in blocks]
     parts: list[list[int]] = [[]]
     weight, left = 0, sum(weights)      # of this part so far; of everything not yet in a finished part
     share = left / max(2, -(-left // int(limit * .8)))
@@ -254,7 +243,6 @@ def split_document(name: str, text: str, taken: set[str], limit: int = FILE_LIMI
 
     header = text[:text.index('<html')]
     used: set[int] = set()
-    placed: set[str] = set()
     result = []
     for number, part in enumerate(parts):
         new = ET.Element(root.tag, root.attrib)
@@ -276,16 +264,6 @@ def split_document(name: str, text: str, taken: set[str], limit: int = FILE_LIMI
                 box.text, box.tail = '\n', '\n'
                 open_now.append((section, box))
             (open_now[-1][1] if open_now else page).append(el)
-        if notes_box is not None:
-            wanted = {unquote(a.get('href')[1:]) for a in page.iter(f'{{{XHTML}}}a') if (a.get('href') or '').startswith('#')}
-            mine = [i for i in notes if i not in placed and (i in wanted or number == len(parts) - 1)]
-            placed.update(mine)
-            if mine:
-                box = ET.SubElement(page, notes_box.tag, {a: v for a, v in notes_box.attrib.items() if a != 'id' or number == 0})
-                box.text, box.tail = '\n', '\n'
-                for child in notes_box:
-                    if child.get('id') in mine or not child.get('id'):
-                        box.append(copy.deepcopy(child))
         # <span/> is right in XML, but a reader that takes the file for HTML never closes it
         markup = re.sub(r'<(?!(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)\b)([a-zA-Z][\w:.-]*)((?:\s[^<>]*?)?)\s*/>',
                         r'<\1\2></\1>', ET.tostring(new, encoding='unicode'))
@@ -305,36 +283,49 @@ def split_document(name: str, text: str, taken: set[str], limit: int = FILE_LIMI
 
 CONTENT = {     # what a manifest item must declare when its file holds it
     'mathml': r'<(?:\w+:)?math\b', 'svg': r'<(?:\w+:)?svg\b',
-    'scripted': r'<(?:script|form|input|button|select|textarea)\b',
+    'scripted': r'<(?:script|form|input|button|select|textarea)\b|<[a-zA-Z][^<>]*\son[a-z]+="',
     'remote-resources': r'<(?:img|audio|video|source|iframe|object|embed)\b[^>]*\s(?:src|data)="https?:'}
 
 
-def add_to_package(opf: str, opf_name: str, parts: list[tuple[str, str]]) -> str:
-    """List the new files in the manifest and, after the one they continue, in the spine."""
+def manifest_item(opf: str, opf_name: str, name: str) -> re.Match:
     base = posixpath.dirname(opf_name)
-    name = parts[0][0]
-    item = next(m for m in re.finditer(r'<item\b[^>]*/>', opf)
+    return next(m for m in re.finditer(r'<item\b[^>]*/>', opf)
                 if posixpath.normpath(posixpath.join(base, unquote(html.unescape(attrs_of(m[0]).get('href', ''))))) == name)
-    ident, declared = attrs_of(item[0])['id'], (attrs_of(item[0]).get('properties') or '').split()
-    spine = next(m for m in re.finditer(r'<itemref\b[^>]*/>', opf) if attrs_of(m[0]).get('idref') == ident)
+
+
+def add_to_package(opf: str, opf_name: str, after: str, files: list[str], ident: str | None = None) -> str:
+    """List new files in the manifest and in the spine, after the file they follow. ident: the id
+    for a file that continues no other."""
+    item = manifest_item(opf, opf_name, after)
+    before = attrs_of(item[0])['id']
+    spine = next(m for m in re.finditer(r'<itemref\b[^>]*/>', opf) if attrs_of(m[0]).get('idref') == before)
     ids = set(re.findall(r'\sid="([^"]*)"', opf))
-
-    def properties(text: str, first: bool) -> str:
-        kept = [p for p in declared if (re.search(CONTENT[p], text) if p in CONTENT else first)]
-        return f' properties="{" ".join(kept)}"' if kept else ''
-
-    own = re.sub(r'\sproperties="[^"]*"', '', item[0])
-    items = re.sub(r'\s*/>$', '', own) + properties(parts[0][1], True) + ' />'
-    refs, n = '', 1
-    for file, text in parts[1:]:
-        n += 1
-        while f'{ident}-{n}' in ids:
+    items, refs, n = '', '', 1
+    for file in files:
+        new = ident
+        while new is None or new in ids:
             n += 1
-        items += (f'\n    <item id="{ident}-{n}" href="{html.escape(quote(posixpath.relpath(file, base or ".")))}"'
-                  f' media-type="application/xhtml+xml"{properties(text, False)} />')
-        refs += f'\n    <itemref idref="{ident}-{n}" />'
+            new = f'{ident or before}-{n}'
+        ids.add(new)
+        items += (f'\n    <item id="{new}" href="{html.escape(quote(posixpath.relpath(file, posixpath.dirname(opf_name) or ".")))}"'
+                  ' media-type="application/xhtml+xml" />')
+        refs += f'\n    <itemref idref="{new}" />'
     opf = opf[:spine.end()] + refs + opf[spine.end():]
-    return opf[:item.start()] + items + opf[item.end():]
+    return opf[:item.end()] + items + opf[item.end():]
+
+
+def declare(opf: str, opf_name: str, documents: dict[str, str]) -> str:
+    """The manifest says of each file whether it holds formulas, drawings, scripts or remote media;
+    that changes when its notes leave it or when it is split."""
+    for name, text in documents.items():
+        item = manifest_item(opf, opf_name, name)
+        said = (attrs_of(item[0]).get('properties') or '').split()
+        kept = [p for p in said if p not in CONTENT] + [p for p, pattern in CONTENT.items() if re.search(pattern, text)]
+        if set(kept) == set(said):
+            continue
+        fresh = re.sub(r'\s*/>$', '', re.sub(r'\sproperties="[^"]*"', '', item[0]))
+        opf = opf[:item.start()] + fresh + (f' properties="{" ".join(kept)}"' if kept else '') + ' />' + opf[item.end():]
+    return opf
 
 
 def in_tags(pattern: str, change, text: str) -> str:
@@ -342,20 +333,200 @@ def in_tags(pattern: str, change, text: str) -> str:
     return re.sub(r'<[a-zA-Z][^<>]*>', lambda m: re.sub(pattern, change, m[0]), text)
 
 
-def repoint(name: str, text: str, family: dict[str, str], home: dict[tuple[str, str], str]) -> str:
-    """Links into a file that was split. The ids of Pandoc's notes are the same in every chapter
-    (fn1, fn2 …), so a target is looked for in the parts of the file the link led to.
-    family: each part's first file; home: (first file, id) to the part that has it now."""
+def repoint(name: str, text: str, moved: dict[tuple[str, str], tuple[str, str]], now: str | None = None) -> str:
+    """Links to what has moved. moved: (file, id) before to (file, id) now. The ids of Pandoc's notes
+    are the same in every chapter (fn1, fn2 …), so the file counts as much as the id.
+    now: the file the text itself is in, when it has moved as well."""
+    now = now or name
+
     def fix(m: re.Match) -> str:
-        if re.match(r'[a-z][a-z0-9+.-]*:', m[2]):
+        if re.match(r'[a-z][a-z0-9+.-]*:|//', m[2]):
             return m[0]
         led_to = posixpath.normpath(posixpath.join(posixpath.dirname(name), unquote(html.unescape(m[2])))) if m[2] else name
-        file = home.get((family.get(led_to, ''), html.unescape(unquote(m[3]))))
-        if file is None:
+        ident = html.unescape(unquote(m[3] or ''))
+        file, new = moved.get((led_to, ident), (led_to, ident))
+        if now == name and (file, new) == (led_to, ident) or not m[2] and not ident:
             return m[0]
-        path = '' if file == name else posixpath.relpath(file, posixpath.dirname(name) or '.')
-        return f'{m[1]}{html.escape(path)}#{m[3]}"'
-    return in_tags(r'(\s(?:href|src)=")([^"#]*)#([^"]+)"', fix, text)
+        path = '' if file == now and new else quote(posixpath.relpath(file, posixpath.dirname(now) or '.'))
+        return f'{m[1]}{html.escape(path)}' + (f'#{m[3] if new == ident else quote(new)}' if new else '') + '"'
+    return in_tags(r'(\s(?:xlink:)?(?:href|src)=")([^"#]*)(?:#([^"]*))?"', fix, text)
+
+
+NOTES_TITLES = {'ca': 'Notes', 'cs': 'Poznámky', 'da': 'Noter', 'de': 'Anmerkungen', 'el': 'Σημειώσεις', 'en': 'Notes', 'es': 'Notas',
+                'eu': 'Oharrak', 'fr': 'Notes', 'gl': 'Notas', 'hu': 'Jegyzetek', 'it': 'Note', 'la': 'Notae', 'nb': 'Noter',
+                'nl': 'Noten', 'nn': 'Noter', 'no': 'Noter', 'pl': 'Przypisy', 'pt': 'Notas', 'ro': 'Note', 'ru': 'Примечания',
+                'sk': 'Poznámky', 'sv': 'Noter', 'tr': 'Notlar', 'uk': 'Примітки'}
+NOTES_NAMES = {'notes', 'endnotes', 'end notes', 'notas finales', 'notas finais', 'notes finales', 'note finali'}
+NOTES_BOX = re.compile(r'\s*<section\b[^>]*\bepub:type="(?:foot|end)notes"[^>]*>\s*(?:<hr\b[^>]*/>\s*)?</section>')
+ELEMENT_ID = re.compile(r'<[a-zA-Z][^<>]*?\sid="([^"]+)"')
+
+
+# "One", "Chapter 1", "Appendix II" on a line of their own, as a heading from Word has them
+CHAPTER_LABEL = re.compile(r'(?:[^\W\d_]+\s+)?(?:\d+|(?-i:[IVXLC]+))\W*|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve'
+                           r'|(?:thir|four|fif|six|seven|eigh|nine)teen|twenty(?:[ -]\w+)?'
+                           r'|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|doce|trece|catorce|quince|dieci\w+|veint\w+)', re.I)
+
+
+def heading_line(markup: str) -> str:
+    """The inside of a heading on one line, without note markers, page marks and links."""
+    line = re.sub(r'<a\b[^>]*epub:type="noteref".*?</a>|<annotation\b.*?</annotation>', '', markup, flags=re.S)
+    line = re.sub(r'<img\b[^>]*?\balt="([^"]*)"[^>]*>', r'\1', line)
+    label, broken, title = re.split(r'(<br\b[^>]*>)', line, maxsplit=1) if '<br' in line else ('', '', line)
+    if broken and ('chapter-label' in label or CHAPTER_LABEL.fullmatch(plain(label))):
+        line = label.strip() + ('' if re.search(r'[^\w\s)\]]$', plain(label)) else '.') + ' ' + title
+    line = re.sub(r'<br\b[^>]*>', ' ', line)
+    line = re.sub(r'(<math\b.*?</math>)|</?(?!/?(?:i|em|b|strong|sup|sub|span|bdi|bdo)\b)[a-zA-Z][^<>]*>', lambda m: m[1] or '', line, flags=re.S)
+    line = in_tags(r'\s(?:(?:id|data-[\w-]+)="[^"]*"|class="chapter-label")', '', line)
+    line = re.sub(r'<span\b[^>]*>\s*</span>|<span\b[^>]*/>', '', line)
+    line = re.sub(r'<span>((?:(?!</?span\b).)*)</span>', r'\1', line, flags=re.S)
+    return re.sub(r'\s+', ' ', line).strip() if plain(line) else ''
+
+
+def opening_heading(text: str) -> str:
+    """The heading a file begins with; empty when text comes first (front matter)."""
+    body = text[text.index('<body'):]
+    found = HEADING.search(body)
+    return heading_line(found['text']) if found and not plain(body[:found.start()]) else ''
+
+
+def note_groups(files: list[tuple[str, str]]) -> list[tuple[str, list[tuple[str, re.Match]]]]:
+    """The notes of one chapter (its file, and those it goes on in) as [(heading, [(file, note)])].
+    There is one group, unless the numbers start again under headings inside the file: a part of the
+    book with its chapters in it. Then each of those chapters has its own."""
+    events: list[tuple] = []        # headings (level, text) and notes (0, file, note, number), as they come
+    for name, text in files:
+        notes = {attrs_of(n['attrs']).get('id'): n for n in ASIDE.finditer(text)}
+        body = ASIDE.sub('', text)
+        found = [(m.start(), int(m[0][2]), m['text']) for m in HEADING.finditer(body)]
+        for m in NOTEREF.finditer(body):
+            note = notes.pop(attrs_of(m['attrs']).get('href', '')[1:], None)
+            if note:
+                found.append((m.start(), 0, name, note, plain(m[0])))
+        events += [f[1:] for f in sorted(found, key=lambda f: f[0])]
+        events += [(0, name, note, '') for note in notes.values()]      # no marker leads to these
+    starts: list[int] = []
+    last, since = 0, []
+    for at, event in enumerate(events):
+        if event[0]:
+            since.append(at)
+        elif event[3].isdecimal():
+            if int(event[3]) <= last:
+                if not since:       # the numbers start again on every page, not in every chapter
+                    starts = []
+                    break
+                top = min(events[i][0] for i in since)
+                starts.append(max(i for i in since if events[i][0] == top))
+            last, since = int(event[3]), []
+    first = opening_heading(files[0][1])
+    if starts:
+        level, begin = events[starts[0]][0], next(i for i, e in enumerate(events) if not e[0])
+        above = [e for e in events[:begin] if e[0] == level]
+        first = heading_line(above[-1][1]) if above else first
+    edges = [0] + starts + [len(events)]
+    return [(first if n == 0 else heading_line(events[a][1]), [(e[1], e[2]) for e in events[a:b] if not e[0]])
+            for n, (a, b) in enumerate(zip(edges, edges[1:]))]
+
+
+def group_notes(order: list[str], texts: dict[str, str], taken: set[str], title: str | None) \
+        -> tuple[dict[str, str], str | None, str, dict[tuple[str, str], tuple[str, str]], list[str]]:
+    """All the notes of the book in one section at its end, under the name of each chapter: (the files
+    that change, the file with the notes, its title, what moved, the chapters without a name). Pandoc leaves them at the end of
+    every chapter file. Each becomes a <div>: Apple Books hides an <aside> footnote on the page and
+    shows it in the pop-up only, so that a section of them would look empty.
+    A book that keeps a "Notes" section of its own after the last note gets them there."""
+    holders = [n for n in order if ASIDE.search(texts[n])]
+    if not holders:
+        return {}, None, '', {}, []
+    language = re.search(r'<html\b[^>]*\slang="([a-zA-Z]+)', texts[holders[0]])
+    usual = NOTES_TITLES.get(language[1].lower() if language else 'en', 'Notes')
+    title = title or usual
+    names = NOTES_NAMES | {title.casefold(), usual.casefold()}
+    last = max((order.index(n) for n in holders[:-1]), default=-1)
+    host = next((n for n in order[last + 1:] if (n == holders[-1] or order.index(n) > order.index(holders[-1]))
+                 and re.sub(r'^\W+|\W+$', '', plain(opening_heading(texts[n]))).casefold() in names), None)
+    file = host
+    if host is None:
+        folder, n = posixpath.dirname(holders[0]), 1
+        while file is None or file in taken:
+            file, n = posixpath.join(folder, f'notes{"" if n == 1 else f"-{n}"}.xhtml'), n + 1
+    ids = set(ELEMENT_ID.findall(ASIDE.sub('', texts[host]))) if host else set()
+    box = 'notes'
+    while box in ids:
+        box += '-list'
+    ids.add(box)
+
+    moved: dict[tuple[str, str], tuple[str, str]] = {}
+    chapters: list[list[tuple[str, str]]] = []
+    for name in holders:        # an EPUB split before its notes were gathered: ch005-2.xhtml goes on with ch005.xhtml
+        part = re.fullmatch(r'(.+)-\d+(\.x?html)', name)
+        before = part and part[1] + part[2]
+        if before in order and chapters and re.sub(r'-\d+(?=\.x?html$)', '', chapters[-1][0][0]) == before:
+            chapters[-1].append((name, texts[name]))
+        else:
+            chapters.append([(name, texts[name])] if before not in order else [(before, texts[before]), (name, texts[name])])
+    groups: list[tuple[str, str, list[tuple[str, str]]]] = []       # (its first file, its heading, [(file, note)])
+    number = 0
+    for heading, found in (g for files in chapters for g in note_groups(files)):
+        notes = []
+        for name, note in found:
+            new: dict[str, str] = {}
+            own = attrs_of(note['attrs']).get('id')
+            for old in ELEMENT_ID.findall(note[0]):
+                fresh, n = old, 1
+                if html.unescape(old) == own:
+                    number += 1
+                    fresh = f'fn{number}'
+                while fresh in ids:
+                    n += 1
+                    fresh = f'{old}-{n}' if html.unescape(old) != own else f'fn{number}-{n}'
+                ids.add(fresh)
+                new[old] = fresh
+                moved[(name, html.unescape(old))] = (file, html.unescape(fresh))
+            attrs = re.sub(r'\s(?:epub:type|role)="[^"]*"', '', note['attrs'])
+            whole = f'<div epub:type="footnote" role="doc-footnote"{attrs}>{note["body"]}</div>'
+            notes.append((name, in_tags(r'(\sid=")([^"]+)"', lambda m: f'{m[1]}{new.get(m[2], m[2])}"', whole)))
+        groups.append((found[0][0], heading, notes))
+
+    section = f'<section id="{box}" class="{"" if host else "level1 "}endnotes" epub:type="endnotes" role="doc-endnotes">\n'
+    if host is None:
+        section += f'<h1 class="notes-heading">{html.escape(title)}</h1>\n'
+    for at, (_, heading, notes) in enumerate(groups):
+        if heading or not at:
+            section += ('</section>\n' if at else '') + '<section class="notes-chapter">\n' + (f'<h2 class="notes-heading">{heading}</h2>\n' if heading else '')
+        section += ''.join(repoint(name, note, moved, now=file) + '\n' for name, note in notes)
+    section += '</section>\n</section>\n'
+
+    changed = {}
+    for name in order:
+        text = ASIDE.sub('', texts[name]) if name in holders else texts[name]
+        changed[name] = repoint(name, NOTES_BOX.sub('', text) if name in holders else text, moved)
+    if host:
+        at = re.search(r'(?:</section>\s*)?</body>', changed[host]).start()
+        changed[host] = changed[host][:at] + section + changed[host][at:]
+    else:
+        head = texts[holders[0]]
+        head = TITLE.sub(lambda m: f'<title>{html.escape(title)}</title>', head[:head.index('<body')], count=1)
+        changed[file] = f'{head}<body epub:type="backmatter">\n{section}</body>\n</html>\n'
+    return {n: t for n, t in changed.items() if t != texts.get(n)}, file, title, moved, [n for n, heading, _ in groups[1:] if not heading]
+
+
+def add_to_contents(name: str, text: str, file: str, title: str, listed: bool) -> str:
+    """The Notes section in the table of contents, the landmarks and the NCX. listed: the contents
+    have it already, because it is a section of the book."""
+    href, title = html.escape(quote(posixpath.relpath(file, posixpath.dirname(name) or '.'))), html.escape(title)
+    if name.endswith('.ncx') and listed:
+        return text
+    if name.endswith('.ncx'):
+        n = len(re.findall(r'<navPoint\b', text))
+        while f'id="navPoint-{n}"' in text:
+            n += 1
+        at = text.rindex('</navMap>')
+        return (text[:at] + f'<navPoint id="navPoint-{n}">\n<navLabel>\n<text>{title}</text>\n</navLabel>\n<content src="{href}" />\n</navPoint>\n' + text[at:])
+    for kind, extra in (('toc', ''), ('landmarks', ' epub:type="endnotes"')):
+        found = re.search(rf'<nav\b[^>]*\bepub:type="{kind}"[^>]*>.*?(</ol>\s*)</nav>', text, re.S)
+        if found and not (listed and kind == 'toc'):
+            text = text[:found.start(1)] + f'<li><a href="{href}"{extra}>{title}</a></li>\n' + text[found.start(1):]
+    return text
 
 
 VALID_ID = re.compile(r'[A-Za-z][A-Za-z0-9_:.-]*')
@@ -479,7 +650,7 @@ def polish_document(text: str, labels: list[str] | None, cursor: list[int],
             cursor[0] += 1
         elif href[1:] in custom_marks:
             label = custom_marks[href[1:]]
-        elif finished:      # polished before: its labels stand
+        elif finished or not href.startswith('#'):      # polished before: its labels stand
             label = plain(match.group(0)) or '*'
         else:
             label = str(counter[0])
@@ -542,6 +713,7 @@ def main() -> None:
     parser.add_argument('--numbering', choices=['chapter', 'continuous'], default='chapter',
                         help='without --source: restart note numbers in every chapter file '
                              '(Pandoc\'s behaviour) or number them through the whole book')
+    parser.add_argument('--notes-title', help='heading of the section with the notes (default: "Notes" in the language of the book)')
     args = parser.parse_args()
 
     source = args.epub.resolve()
@@ -575,35 +747,61 @@ def main() -> None:
         text_of = lambda n: (changed[n] if n in changed else zin.read(n)).decode('utf-8')
         opf_name = ET.fromstring(zin.read('META-INF/container.xml')).find('.//{*}rootfile').get('full-path')
         nav_file, added, split_files = nav_document(zin), [], 0
-        family: dict[str, str] = {}
+        contents = [n for n in zin.namelist() if n.endswith('.ncx') or n == nav_file]
         names_now = set(zin.namelist())
+
+        relinked, _ = relink({n: text_of(n) for n in order if n in names_now})
+        changed.update({name: text.encode('utf-8') for name, text in relinked.items()})
+        chapters = [n for n in order if n != nav_file and n in names_now]
+        gathered, notes_file, notes_title, moved, nameless = group_notes(chapters, {n: text_of(n) for n in chapters}, names_now, args.notes_title)
+        touched = set(gathered)
+        changed.update({n: t.encode('utf-8') for n, t in gathered.items()})
+        if notes_file:
+            for name in contents:
+                text = repoint(name, text_of(name), moved)
+                changed[name] = add_to_contents(name, text, notes_file, notes_title, notes_file in names_now).encode('utf-8')
+            for name in [n for n in zin.namelist() if n.lower().endswith('.css')]:      # of an EPUB made with the notes in each chapter
+                text = text_of(name)
+                fresh = text.replace('aside.footnote', 'div.footnote').replace('section.footnotes', 'section.notes-chapter')
+                if fresh != text:
+                    changed[name] = fresh.encode('utf-8')
+        if notes_file and notes_file not in names_now:
+            changed[opf_name] = add_to_package(text_of(opf_name), opf_name, order[-1], [notes_file], 'notes').encode('utf-8')
+            order.append(notes_file)
+            added.append(notes_file)
+            names_now.add(notes_file)
+
+        moved = {}
         for name in list(order):
-            if name == nav_file or name not in zin.namelist():
+            if name == nav_file or name not in names_now:
                 continue
             parts = split_document(name, text_of(name), names_now)
             if len(parts) > 1:
                 split_files += 1
                 more = [n for n, _ in parts[1:]]
                 changed.update({n: t.encode('utf-8') for n, t in parts})
-                family.update({n: name for n, _ in parts})
-                changed[opf_name] = add_to_package(text_of(opf_name), opf_name, parts).encode('utf-8')
+                home = {html.unescape(i): n for n, t in reversed(parts) for i in ELEMENT_ID.findall(t)}
+                moved.update({(n, i): (there, i) for n, _ in parts for i, there in home.items()})
+                changed[opf_name] = add_to_package(text_of(opf_name), opf_name, name, more).encode('utf-8')
                 order[order.index(name) + 1:order.index(name) + 1] = more
                 added += more
-        if added:
-            home = {(first, html.unescape(found)): name for name, first in family.items()
-                    for found in re.findall(r'<[^>]*?\sid="([^"]+)"', text_of(name))}
-            for name in order + [n for n in zin.namelist() if n.endswith('.ncx') or n == nav_file]:
+                touched.update(n for n, _ in parts)
+        if moved:
+            for name in dict.fromkeys(order + contents):
                 text = text_of(name)
-                fresh = repoint(name, text, family, home)
+                fresh = repoint(name, text, moved)
                 if fresh != text:
                     changed[name] = fresh.encode('utf-8')
+        if touched or nav_file:
+            changed[opf_name] = declare(text_of(opf_name), opf_name, {n: text_of(n) for n in sorted(touched | ({nav_file} if nav_file else set()))}).encode('utf-8')
         known = set(zin.namelist()) | set(added)
-        relinked, _ = relink({n: changed[n].decode('utf-8') if n in changed else zin.read(n).decode('utf-8')
-                              for n in order if n in known})
-        changed.update({name: text.encode('utf-8') for name, text in relinked.items()})
         nav_name, pages = nav_document(zin), 0
         if nav_name:
-            text = changed[nav_name].decode('utf-8') if nav_name in changed else zin.read(nav_name).decode('utf-8')
+            text = text_of(nav_name)
+            # a heading that is a picture: Pandoc copies the picture into the contents with a path that is wrong there
+            named = re.sub(r'(<li\b[^>]*><a\b[^>]*>[^<]*)<img\b[^>]*?\balt="([^"]+)"[^>]*>', r'\1\2', text)
+            if named != text:
+                text, changed[nav_name] = named, named.encode('utf-8')
             documents = [(n, changed[n].decode('utf-8') if n in changed else zin.read(n).decode('utf-8'))
                          for n in order if n != nav_name and n in known]
             text, pages = add_page_list(nav_name, text, documents)
@@ -644,8 +842,11 @@ def main() -> None:
     temporary.replace(output)
     print(f'{output}: {totals["refs"]} note reference(s), {totals["notes"]} note(s) normalised, '
           f'{totals["styles"]} empty style element(s) removed' + (f', {pages} printed pages listed' if pages else '')
-          + (f', {split_files} long file(s) split' if added else '') + (f', {ids} id(s) made plain' if ids else '') + (f', {images} CMYK image(s) converted to RGB' if images else '')
+          + (f', gathered in {notes_file}' if notes_file else '')
+          + (f', {split_files} long file(s) split' if split_files else '') + (f', {ids} id(s) made plain' if ids else '') + (f', {images} CMYK image(s) converted to RGB' if images else '')
           + (f', {len(empty)} empty stylesheet(s) removed' if empty else ''))
+    for name in nameless:
+        print(f'  {name} has notes but no heading with words in it (a picture without alt text?): they stand under the chapter before it')
     for name in stuck:
         print(f'  CMYK image not converted (needs sips or ImageMagick): {name}')
 

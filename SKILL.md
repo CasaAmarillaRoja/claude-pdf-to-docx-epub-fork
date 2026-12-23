@@ -1,6 +1,6 @@
 ---
 name: claude-pdf-to-docx-epub
-description: Convert book-length PDFs (monographs, edited volumes, scholarly books), including scans and two-page spreads, into an editable Word DOCX with real footnotes and a reflowable EPUB 3 with pop-up footnotes, preserving headings, chapter authors, block quotations, italics and small caps, figures, bibliography and index. Use for PDF-to-DOCX, PDF-to-EPUB, DOCX-to-EPUB with working notes, or a complete PDF book conversion.
+description: Convert book-length PDFs (monographs, edited volumes, scholarly books), including scans and two-page spreads, into an editable Word DOCX with real footnotes and a reflowable EPUB 3 with all its notes together at the end of the book, opening as pop-ups from the text, preserving headings, chapter authors, block quotations, italics and small caps, figures, bibliography and index. Use for PDF-to-DOCX, PDF-to-EPUB, DOCX-to-EPUB with working notes, or a complete PDF book conversion.
 compatibility: macOS or Linux with Python 3.9+ (standard library only), Pandoc 3.x, and Poppler (pdftohtml, pdftotext, pdftoppm). Scanned books also need ImageMagick and Tesseract, and read best on macOS, which adds Apple Vision and the system spell checker. Optional - epubcheck, Calibre, LibreOffice, mutool or qpdf for booklets.
 metadata:
   workflow: pdf-reconstruction-docx-epub
@@ -214,7 +214,7 @@ Config keys you will use most:
 | `lang`, `title` | language (drives hyphenation in readers and the hyphen rules) and HTML title; both are inferred when absent |
 | `skip_pages` | cover, half-title, series page, title page (Pandoc makes its own title page), blank pages |
 | `toc_pages` | printed contents pages, if not auto-detected (they are always skipped) |
-| `endnote_pages` | PDF pages of notes printed at the end of the book: each goes to its marker as a pop-up, and the printed "Notes" section disappears as a chapter (tell the user) |
+| `endnote_pages` | PDF pages of notes printed at the end of the book: each is linked to its marker. The EPUB has them together again in its "Notes" section (section 7); in the DOCX they are footnotes, and the printed section is gone (tell the user) |
 | `page_anchors`, `page_labels` | mark where each printed page begins and link the index to it (on by default); `{"PDF page": "printed number"}` where the folios do not tell |
 | `front_matter_until` | last PDF page of front matter, if the guess is wrong |
 | `font_maps` | per-font character maps for garbled fonts (section 3) |
@@ -243,7 +243,8 @@ Read the summary it prints and `book.report.json`, fix the config, re-run, until
    (a marker the script missed, a note continued oddly, a page wrongly treated as notes).
    `endnote_groups` lists the notes of each chapter: compare it with the printed section.
    `endnote_text_kept`: text on the notes' pages that is neither a note nor a chapter's name (an
-   introduction, a list of abbreviations); it stays under the "Notes" heading. A note without a
+   introduction, a list of abbreviations); it stays under the "Notes" heading, and the EPUB's
+   notes go below it. A note without a
    marker is kept as a visible paragraph and named in `note_problems`. `exponents`: raised
    figures taken for powers (m², x²), not notes.
    `printed_pages`, `page_numbers_repeated` (a count that starts again: those pages get no
@@ -436,18 +437,31 @@ python3 "$SKILL_DIR/scripts/validate_epub.py" --epub book.epub --source book.htm
 epubcheck book.epub        # or: --epubcheck /path/to/epubcheck.jar on the line above
 ```
 
-`polish_epub.py` makes notes work everywhere: every marker is `<sup>` inside
-`<a epub:type="noteref" role="doc-noteref">`, every note is an
-`<aside epub:type="footnote" role="doc-footnote">` that starts with its label linked back
-to the marker. Apple Books, Kobo, Thorium and Kindle (Send to Kindle) show these as
-pop-ups; readers without pop-ups jump to the note at the end of the chapter and back.
+**All the notes of the book stand together at its end, never at the end of each chapter.** Pandoc
+leaves them in every chapter file; `polish_epub.py` gathers them in one "Notes" section, the last
+of the book and of its contents, under the name of each chapter, because the numbers start again in
+each (in a part of the book that holds several chapters, under the heading where they start again).
+A line `… has notes but no heading with words in it` names a chapter whose heading is a picture
+without alt text: write the alt text. The section's heading is in the book's language
+(`--notes-title` sets another). When the book keeps a "Notes" section of its own after its last
+note (an introduction to them, a list of abbreviations), they go there. `validate_epub.py` fails an
+EPUB with notes anywhere else. An EPUB that this skill made with notes in each chapter is put right
+by running `polish_epub.py` on it.
+
+The notes work everywhere: every marker is `<sup>` inside
+`<a epub:type="noteref" role="doc-noteref">`, every note is a
+`<div epub:type="footnote" role="doc-footnote">` that starts with its label linked back
+to the marker. Apple Books, Kobo, Thorium and Calibre show these as pop-ups, from another file as
+well, and so do the Kindles that make a pop-up of any two-way link; other readers jump to the note
+and back. It is a `<div>` because Apple Books leaves an `<aside>` footnote out of the page and shows
+it in the pop-up only: the section would look empty.
 With `--source`, the labels are the printed ones (per-chapter or continuous numbering,
 "*"). It also removes Pandoc's empty `<style>` elements, gives chapter files real titles,
 adds the list of printed pages, repairs links to figures that Pandoc put in another file,
 and keeps `mimetype` first and uncompressed. It also removes what Calibre objects to and some
 readers stumble over: ids with accents (Pandoc makes them from headings, so every Spanish or
 French book has them), images in the printer's CMYK colours, empty stylesheets, and chapter
-files over 240 KB, which it continues in a second file. Its last line says how many of each; a
+and notes files over 240 KB, which it continues in a second file. Its last line says how many of each; a
 `CMYK image not converted` line needs `sips` or ImageMagick. `assets/epub.css` is a reflowable book
 stylesheet (indents, no paragraph spacing, hyphenation, small-caps sections, notes,
 hanging bibliography, index, verse, epigraphs) that leaves font and size to the reader. Adapt it
@@ -488,7 +502,8 @@ Report exactly which of these ran:
 3. `validate_docx.py` exits 0 (ZIP, XML, content types, relationships, mc:Ignorable
    prefixes, schema order, footnotes vs source, bookmarks, TOC field, text vs source).
 4. `validate_epub.py` exits 0 (package, metadata, links, notes in both directions,
-   labels, no bare superscript markers, no note markers in the TOC, text vs source), and its
+   all of them together at the end of the book, labels, no bare superscript markers, no note
+   markers in the TOC, text vs source), and its
    line `calibre Check Book: 0 message(s)` is there; if it says `not run`, say so.
 5. `epubcheck` reports 0 errors. It does not check notes: gates 1-4 do.
 6. A look at the result: render a chapter opening and its notes, a quotation, verse, the

@@ -371,20 +371,17 @@ a.footnote-ref sup {
   vertical-align: super;
 }
 
-section.footnotes {
-  margin-top: 2.5em;
-  font-size: 0.85em;
+h2.notes-heading {
+  margin: 1.8em 0 0.8em 0;
+  font-size: 1.05em;
 }
 
-section.footnotes hr {
-  margin: 0 0 1em 0;
-}
-
-aside.footnote {
+div.footnote {
   margin: 0 0 0.6em 0;
+  font-size: 0.9em;
 }
 
-aside.footnote p {
+div.footnote p {
   text-indent: 0;
   text-align: left;
 }
@@ -395,7 +392,7 @@ aside.footnote p {
   margin-top: 0.8em;
 }
 
-aside.footnote p + p {
+div.footnote p + p {
   text-indent: 1.5em;
 }
 

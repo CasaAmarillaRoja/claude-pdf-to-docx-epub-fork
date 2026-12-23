@@ -44,7 +44,10 @@ NOTE_ROLES = {'doc-footnote', 'doc-endnote'}
 MARKER = re.compile(r'^\s*[\[(]?(\d{1,4}|[*†‡§¶#]+)[\])]?\s*$')
 WORD = re.compile(r'\w+', re.UNICODE)
 BLOCKS = {'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'figcaption',
-          'aside', 'section', 'td', 'th', 'br', 'dt', 'dd', 'figure', 'body'}
+          'caption', 'aside', 'section', 'td', 'th', 'br', 'dt', 'dd', 'figure', 'body'}
+
+# not words of the page: the annotation is the TeX that Pandoc puts beside a formula
+SILENT = {'script', 'style', 'title', 'annotation', 'annotation-xml'}
 
 
 class Report:
@@ -115,7 +118,7 @@ class SourceText(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag in {'script', 'style', 'title'}:
+        if tag in SILENT:
             self._skip += 1
         elif tag == 'aside':
             self._aside += 1
@@ -125,7 +128,7 @@ class SourceText(HTMLParser):
             self.handle_data(' ')
 
     def handle_endtag(self, tag):
-        if tag in {'script', 'style', 'title'} and self._skip:
+        if tag in SILENT and self._skip:
             self._skip -= 1
         elif tag == 'aside' and self._aside:
             self._aside -= 1
@@ -426,6 +429,48 @@ def main() -> None:
             if a.get('href') and not re.match(r'^[a-z][a-z0-9+.-]*:', a.get('href')):
                 link_targets.add(resolve(doc, a.get('href')))
 
+    # notes stand together at the end of the book, where the reader can also see them on the page
+    with_refs = [d for d in spine if d in documents and any(is_noteref(a) and resolve(d, a.get('href') or '')[0] != d
+                                                            for a in documents[d].iter(f'{{{XHTML}}}a'))]
+    for doc in spine:
+        if doc not in documents:
+            continue
+        own = [e for e in documents[doc].iter() if is_note(e)]
+        if not own:
+            continue
+        loose = 0
+        for element in own:
+            node = element
+            while node is not None and 'endnotes' not in (node.get(EPUB_TYPE) or '').split():
+                node = parents[doc].get(node)
+            loose += node is None
+        if loose or with_refs and spine.index(doc) < spine.index(with_refs[-1]):
+            report.error(f'notes-place: {doc} holds {loose or len(own)} note(s) of its own; all the notes belong in one '
+                         'section at the end of the book (polish_epub.py puts them there)')
+        hidden = sum(local(e.tag) == 'aside' for e in own)
+        if hidden:
+            report.error(f'notes-hidden: {doc}: {hidden} note(s) in <aside>, which Apple Books shows in the pop-up only and '
+                         'leaves out of the page; use <div epub:type="footnote">')
+
+    # the chapter names over the notes are copies of the headings of the book, word for word
+    def spelt(element: ET.Element) -> str:
+        if local(element.tag) in SILENT or is_noteref(element):
+            return ''
+        return (element.get('alt') or '') + (element.text or '') + ''.join(spelt(c) + (c.tail or '') for c in element)
+
+    letters = lambda element: re.sub(r'[\W_]+', '', spelt(element)).casefold()
+    headings, copies = set(), []
+    for doc in spine:
+        for element in documents[doc].iter() if doc in documents else ():
+            if re.fullmatch(r'h[1-6]', local(element.tag)):
+                if 'notes-heading' not in classes(element):
+                    headings.add(letters(element))
+                elif local(element.tag) != 'h1':
+                    copies.append((doc, element))
+    for doc, element in copies:
+        if letters(element) not in headings:
+            report.error(f'notes-heading: {doc}: "{text_of(element)}" is not a heading of the book')
+
     incoming = collections.Counter()
     note_count = ref_count = 0
     epub_labels: list[str] = []
@@ -549,8 +594,10 @@ def main() -> None:
             def walk(element: ET.Element, in_note: bool) -> None:
                 here = in_note or is_note(element)
                 bucket = notes_text if here else main_text
-                if is_noteref(element) or 'footnote-back' in classes(element):
-                    return  # labels are compared separately
+                if is_noteref(element) or classes(element) & {'footnote-back', 'notes-heading'}:
+                    return  # labels are compared separately; the headings of the notes are not in the source
+                if local(element.tag) in SILENT:
+                    return
                 bucket.append(element.text or '')
                 for child_element in element:
                     walk(child_element, here)

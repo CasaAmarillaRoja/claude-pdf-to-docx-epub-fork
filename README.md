@@ -5,8 +5,9 @@ scholarly books), including scans and two-page spreads, into:
 
 - an editable DOCX with real Word footnotes, book paragraph styles, chapters on new pages
   and note numbers that restart per chapter like the print edition; and
-- a reflowable EPUB 3 whose footnotes are clickable pop-ups (Apple Books, Kobo, Kindle,
-  Thorium) and link back to the text in every other reader.
+- a reflowable EPUB 3 with all its notes together at the end of the book, chapter by chapter;
+  they open as pop-ups from the text (Apple Books, Kobo, Kindle, Thorium) and link back to it
+  in every other reader.
 
 The PDF is first reconstructed into semantic HTML, with paragraphs, headings, notes,
 quotations, lists, small caps, margin numbers, figures, bibliography and index recovered
@@ -54,8 +55,8 @@ book.html ─ pandoc ─> raw.epub ─ polish_epub.py ─> book.epub  ─ valida
 | `scripts/check_structure.py` | Checks the HTML's structure against the PDF: contents and bookmarks vs headings, bibliography and index sections and their entries, notes that swallowed text, note numbering, skipped pages and images, missing pages, language. |
 | `scripts/format_docx.py` | Applies book styles, chapter sections, per-chapter note numbering and custom note marks to Pandoc's DOCX without breaking Word's XML. |
 | `scripts/validate_docx.py` | Checks package integrity, schema order, footnotes, bookmarks and text. |
-| `scripts/polish_epub.py` | Normalises EPUB notes for pop-ups and back links, applies the printed labels, adds the list of printed pages, mends links between chapter files, removes Pandoc's empty styles, makes ids with accents plain, converts CMYK images to RGB, and splits chapter files too long for older readers. |
-| `scripts/validate_epub.py` | Checks package, links, notes in both directions, labels, TOC and text (complements epubcheck), and runs Calibre's own Check Book when Calibre is installed; without it, looks for that list's commonest faults itself. |
+| `scripts/polish_epub.py` | Gathers the notes of every chapter in one "Notes" section at the end of the book, makes them work as pop-ups with links back, applies the printed labels, adds the list of printed pages, mends links between chapter files, removes Pandoc's empty styles, makes ids with accents plain, converts CMYK images to RGB, and splits files too long for older readers. |
+| `scripts/validate_epub.py` | Checks package, links, notes in both directions and their place at the end of the book, labels, TOC and text (complements epubcheck), and runs Calibre's own Check Book when Calibre is installed; without it, looks for that list's commonest faults itself. |
 | `scripts/calibre_check.py` | The part that runs inside Calibre, without opening its window. |
 | `references/calibre-checks.md` | Every fault Calibre's Check Book can report, what it does to a reader, whether a conversion can cause it and what prevents it. |
 | `assets/epub.css` | Reflowable book stylesheet. |

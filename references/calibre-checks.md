@@ -17,7 +17,7 @@ After a new Calibre version, run `validate_epub.py` on a finished book: a new ki
 | Named entities present (`&nbsp;`) ● | W | shown as code in some readers | no: the same | |
 | Invalid or missing namespace | E | the chapter may not open | no | |
 | Filename contains unsafe characters ● | W | file not found on some readers | only files added by hand: Pandoc renames images | names with a-z, 0-9, `-`, `_` only |
-| File too large (over 260 KB) ● | I | old readers fail or turn pages slowly | **yes: one long chapter**, above all with many notes | `polish_epub.py` goes on in a second file, between two paragraphs, with its notes and links |
+| File too large (over 260 KB) ● | I | old readers fail or turn pages slowly | **yes: one long chapter, or the notes of a scholarly book** | `polish_epub.py` goes on in a second file, between two paragraphs or two notes, and mends the links |
 | Duplicate id ● | E | a link goes to the wrong place | hand-written ids | ids are unique in `book.html` |
 | Invalid id ● | W | the link or contents entry may not work | **yes: every heading with an accent** (`capítulo-1`), because Pandoc makes ids from headings | `polish_epub.py` renames them, and every link to them |
 | Bare text in body tag ● | E | text without style, or hidden | hand edits | every paragraph has its own element |
