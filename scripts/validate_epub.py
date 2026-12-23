@@ -5,7 +5,10 @@ epubcheck accepts EPUBs whose notes do not work: unlinked superscripts,
 notes without a way back, note numbers leaking into the table of contents,
 duplicated numbering.  This script checks those things, plus the package
 rules the skill relies on.  With --source it also compares the note labels
-and the text with the reconstructed HTML.
+and the text with the reconstructed HTML.  Where Calibre is installed, its own
+"Check book" runs too, and whatever it would show counts here; without it, this
+script looks for the faults of that list that a conversion can cause.
+references/calibre-checks.md explains every message Calibre has.
 
 Exit status: 0 when no ERROR was found, 1 otherwise.
 """
@@ -13,16 +16,21 @@ from __future__ import annotations
 
 import argparse
 import collections
+import json
+import os
 import posixpath
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urldefrag
 import xml.etree.ElementTree as ET
+
+from polish_epub import VALID_ID, is_cmyk
 
 XHTML = 'http://www.w3.org/1999/xhtml'
 OPS = 'http://www.idpf.org/2007/ops'
@@ -218,12 +226,163 @@ def check_package(zf: zipfile.ZipFile, report: Report):
     return opf_path, manifest, spine, navs[0] if navs else None
 
 
+CALIBRE = '/Applications/calibre.app/Contents/MacOS/calibre-debug'
+
+
+def specificity(selector: str) -> tuple[int, int, int]:
+    text = re.sub(r':not\(([^)]*)\)|:is\(([^)]*)\)', lambda m: ' ' + (m[1] or m[2] or ''), selector)
+    elements = len(re.findall(r'::[\w-]+', text))
+    text = re.sub(r'::[\w-]+', '', text)
+    ids = len(re.findall(r'#[\w-]+', text))
+    classes = len(re.findall(r'\.[\w-]+|\[[^\]]*\]|:[\w-]+(?:\([^)]*\))?', text))
+    text = re.sub(r'#[\w-]+|\.[\w-]+|\[[^\]]*\]|:[\w-]+(?:\([^)]*\))?', ' ', text)
+    return ids, classes, elements + len(re.findall(r'[A-Za-z][\w-]*', text))
+
+
+def css_order(css: str) -> list[tuple[int, str]]:
+    """(line, message) for each selector that follows a more specific one for the same element, and
+    for each selector written twice: what Calibre reports as no-descending-specificity and
+    no-duplicate-selectors."""
+    css = re.sub(r'/\*.*?\*/', lambda m: re.sub(r'[^\n]', ' ', m[0]), css, flags=re.S)
+    found: list[tuple[int, str]] = []
+    seen: dict[tuple, list[tuple[str, tuple]]] = collections.defaultdict(list)
+    lists: set[tuple] = set()
+    context: list[str] = []
+    start = 0
+    for m in re.finditer(r'[{};]', css):
+        prelude = css[start:m.start()]
+        first = start + len(prelude) - len(prelude.lstrip())
+        start = m.end()
+        if m[0] == '}':
+            if context:
+                context.pop()
+            continue
+        if m[0] == ';':
+            continue
+        name = ' '.join(prelude.split())
+        inside = tuple(context)
+        context.append(f'{name} {first}' if name.startswith('@media') else name)       # each block is its own
+        if name.startswith('@') or any(c.startswith(('@font-face', '@page', '@keyframes')) for c in inside):
+            continue
+        parts = [' '.join(p.split()) for p in re.split(r',(?![^(\[]*[)\]])', prelude)]
+        key = (inside, tuple(sorted(parts)))
+        line = css.count('\n', 0, first) + 1
+        if key in lists:
+            found.append((line, f'selector "{", ".join(parts)}" is written twice'))
+        lists.add(key)
+        offset = first
+        for raw, selector in zip(re.split(r',(?![^(\[]*[)\]])', prelude), parts):
+            offset = css.index(raw.strip(), offset) if raw.strip() else offset
+            last = re.split(r'\s*[>+~]\s*|\s+', selector)[-1]
+            last = re.sub(r'(?<!:):(?!:)[\w-]+(?:\([^)]*\))?', '', last)
+            weight = specificity(selector)
+            for other, heavier in seen[(inside, last)]:
+                if heavier > weight:
+                    found.append((css.count('\n', 0, offset) + 1, f'selector "{selector}" must come before the more specific "{other}"'))
+            seen[(inside, last)].append((selector, weight))
+    return found
+
+
+CALIBRE_LIMIT = 260 * 1024      # a longer text file fails in some older readers
+SIGNATURES = {'image/jpeg': (b'\xff\xd8',), 'image/png': (b'\x89PNG\r\n\x1a\n',), 'image/gif': (b'GIF8',), 'image/webp': (b'RIFF',)}
+
+
+def own_checks(zf: zipfile.ZipFile, opf_path: str, manifest: dict, spine: list[str], nav: str | None,
+               documents: dict[str, ET.Element], report: Report) -> None:
+    """The faults on Calibre's list that a conversion can cause, for a computer without Calibre."""
+    names = {n for n in zf.namelist() if not n.endswith('/')}
+    listed = {href for href, _, _ in manifest.values()}
+    used = set(spine) | {nav} | {h for h, mt, p in manifest.values() if 'cover-image' in p or mt == 'application/x-dtbncx+xml'}
+    for href, media_type, _ in manifest.values():
+        if href not in names:
+            continue
+        data = zf.read(href)
+        if media_type == 'text/css':
+            css = re.sub(r'/\*.*?\*/', lambda m: re.sub(r'[^\n]', ' ', m[0]), data.decode('utf-8', 'replace'), flags=re.S)
+            used |= {posixpath.normpath(posixpath.join(posixpath.dirname(href), unquote(u)))
+                     for u in re.findall(r'url\(\s*["\']?([^"\')]+)', css)}
+            if not css.strip():
+                report.error(f'css: {href} is empty')
+            bare = re.sub(r'"[^"\n]*"|\'[^\'\n]*\'', '', css)
+            if bare.count('{') != bare.count('}'):
+                report.error(f'css: {href} has {bare.count("{")} opening and {bare.count("}")} closing braces')
+            for line, message in css_order(data.decode('utf-8', 'replace')):
+                report.error(f'css: {message} [{href}:{line}]')
+        elif media_type in SIGNATURES:
+            if not data.startswith(SIGNATURES[media_type]):
+                report.error(f'image: {href} is damaged or is not {media_type}')
+            elif is_cmyk(data):
+                report.warn(f'image: {href} is in CMYK, the printer\'s colours; convert it to RGB')
+        elif not data.strip():
+            report.error(f'package: {href} is empty')
+
+    for doc, tree in documents.items():
+        counts = collections.Counter(el.get('id') for el in tree.iter() if el.get('id') is not None)
+        for ident, count in counts.items():
+            if count > 1:
+                report.error(f'id: {doc}: "{ident}" is used {count} times')
+            if not VALID_ID.fullmatch(ident):
+                report.warn(f'id: {doc}: "{ident}" may hold only letters without accents, digits and - _ : .')
+        body = tree.find(f'{{{XHTML}}}body')
+        if body is not None and ((body.text or '').strip() or any((c.tail or '').strip() for c in body)):
+            report.error(f'text: {doc}: words directly in <body>, outside any paragraph')
+        for el in tree.iter():
+            for key in ('href', 'src', '{http://www.w3.org/1999/xlink}href'):
+                link = el.get(key)
+                if link is None:
+                    continue
+                if not link.strip():
+                    report.warn(f'link: {doc}: a link leads nowhere ({key}="")')
+                elif re.match(r'(?:file:|/|[A-Za-z]:\\)', link):
+                    report.warn(f'link: {doc}: {link} is a place on one computer')
+                elif not re.match(r'[a-z][a-z0-9+.-]*:', link):
+                    path = unquote(urldefrag(link)[0])
+                    target = posixpath.normpath(posixpath.join(posixpath.dirname(doc), path)) if path else doc
+                    used.add(target)
+                    if local(el.tag) == 'a' and target in names and target not in documents:
+                        report.warn(f'link: {doc}: {link} does not lead to a text file')
+
+    for name in sorted(names):
+        if re.search(r'[^A-Za-z0-9_./-]', name):
+            report.warn(f'package: the file name {name} has accents, spaces or signs')
+        if name in listed:
+            if name not in used:
+                report.warn(f'package: nothing in the book uses {name}')
+        elif name not in ('mimetype', opf_path) and not name.startswith('META-INF/'):
+            report.warn(f'package: {name} is not in the manifest')
+    opf = ET.fromstring(zf.read(opf_path))
+    for ref in opf.iter(f'{{{OPF}}}itemref'):
+        if ref.get('linear') == 'no':
+            report.warn(f'spine: {ref.get("idref")} is marked linear="no"; readers treat that differently')
+    for ident, count in collections.Counter(i.get('id') for i in opf.iter() if i.get('id')).items():
+        if count > 1:
+            report.error(f'id: {opf_path}: "{ident}" is used {count} times')
+
+
+def calibre_check(epub: Path, program: str) -> list[dict] | None:
+    """What Calibre's own Check Book lists for this file; None when it gives no answer."""
+    with tempfile.TemporaryDirectory() as folder:       # never the user's own Calibre settings
+        env = dict(os.environ, CALIBRE_CONFIG_DIRECTORY=folder, CALIBRE_TEMP_DIR=folder, QT_QPA_PLATFORM='offscreen')
+        for _ in range(2):      # its browser engine now and then fails to start
+            try:
+                result = subprocess.run([program, '-e', str(Path(__file__).with_name('calibre_check.py')), '--', str(epub.resolve())],
+                                        capture_output=True, text=True, errors='replace', timeout=120, env=env)
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+            answer = next((l for l in result.stdout.splitlines() if l.startswith('CALIBRE ')), None)
+            if answer:
+                return json.loads(answer[8:])
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--epub', required=True, type=Path)
     parser.add_argument('--source', type=Path, help='reconstructed book HTML to compare against')
     parser.add_argument('--epubcheck', default='auto',
                         help='"auto" (run epubcheck if installed), "none", or the path to epubcheck.jar')
+    parser.add_argument('--calibre', default='auto',
+                        help='"auto" (run Calibre\'s Check Book if installed), "none", or the path to calibre-debug')
     parser.add_argument('--limit', type=int, default=8, help='messages shown per category')
     args = parser.parse_args()
 
@@ -233,7 +392,7 @@ def main() -> None:
     if package is None:
         report.show(args.limit)
         sys.exit(1)
-    _opf, manifest, spine, nav = package
+    opf_path, manifest, spine, nav = package
     names = set(zf.namelist())
 
     documents: dict[str, ET.Element] = {}
@@ -339,7 +498,7 @@ def main() -> None:
             while node is not None:
                 # linked, inside a note (its label), or marked as a real superscript
                 if (local(node.tag) == 'a' or is_note(node) or 'not-a-note' in classes(node)
-                        or (node.get('id') and (doc, node.get('id')) in link_targets)):
+                        or (local(node.tag) not in ('section', 'body', 'html') and node.get('id') and (doc, node.get('id')) in link_targets)):
                     accounted = True
                     break
                 node = doc_parents.get(node)
@@ -420,6 +579,25 @@ def main() -> None:
                 (report.error if line.startswith(('ERROR', 'FATAL')) else report.fact)(f'epubcheck: {line}')
         else:
             report.fact('epubcheck: not run (not installed)')
+
+    program = (shutil.which('calibre-debug') or (CALIBRE if Path(CALIBRE).exists() else None)) if args.calibre == 'auto' else args.calibre
+    listed = calibre_check(args.epub, program) if program and program != 'none' else None
+    for item in listed or []:
+        if item['level'] == 'INFO' and 'too large' in item['text'].lower():
+            continue        # reported below, with what to do
+        show = {'ERROR': report.error, 'CRITICAL': report.error, 'WARN': report.warn}.get(item['level'], report.fact)
+        show(f"calibre: {item['text']} [{item['name']}:{item['line']}]")
+    if listed is not None:
+        report.fact(f'calibre Check Book: {len(listed)} message(s)')
+    else:
+        report.fact('calibre Check Book: not run' + ('' if args.calibre == 'none' else ' (gave no answer)' if program else ' (not installed)')
+                    + '; its commonest faults were looked for by this script')
+        own_checks(zf, opf_path, manifest, spine, nav, documents, report)
+    for doc in documents:
+        size = zf.getinfo(doc).file_size
+        if size > CALIBRE_LIMIT:
+            report.warn(f'size: {doc} is {size // 1024} KB, over the {CALIBRE_LIMIT // 1024} KB some readers can open; '
+                        'polish_epub.py splits long files, so look at why this one stayed whole')
 
     print(f'EPUB: {args.epub}')
     report.show(args.limit)

@@ -332,6 +332,12 @@ def main() -> None:
         if following and styled < len(following) * 0.5:
             problem('WARN', f'{kind} "{heading["text"][:50]}": only {styled} of {len(following)} blocks are '
                             f'{kind} entries')
+        # prose cut into one "entry" per line: the lines run on in lower case, with no stop between them
+        entries = [text.strip() for css, text in following if css in wanted]
+        broken = [b for a, b in zip(entries, entries[1:]) if re.search(r'[^\W\d_],?$', a) and re.match(r'[a-zà-ÿ]', b)]
+        if kind == 'bibliography' and len(broken) >= 3:
+            problem('ERROR', f'bibliography "{heading["text"][:50]}": {len(broken)} entries continue the one before '
+                             f'them: a paragraph was cut into lines ("{broken[0][:50]}")')
         info.append(f'{kind}: "{heading["text"][:50]}" (h{heading["level"]}), {styled} entries')
 
     # 4. Notes: nothing swallowed, numbers in sequence

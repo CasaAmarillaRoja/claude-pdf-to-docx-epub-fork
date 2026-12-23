@@ -45,16 +45,19 @@ book.html ─ pandoc ─> raw.epub ─ polish_epub.py ─> book.epub  ─ valida
 
 | Script | Purpose |
 |---|---|
-| `scripts/scan_to_pdf.py` | For scans: turns sideways and upside-down pages upright, splits two-page spreads, straightens the pages, reads them with Apple Vision and Tesseract (a page Vision hangs on is left to Tesseract and named), votes word by word, takes note markers, type sizes, italics and figures from the pixels, and writes a PDF the other scripts can read, plus sheets of what is still in doubt. |
+| `scripts/scan_to_pdf.py` | For scans: turns sideways and upside-down pages upright, splits two-page spreads, straightens the pages, reads them with Apple Vision and Tesseract (a page Vision hangs on is left to Tesseract and named), votes word by word, takes note markers, type sizes, italics, dashes, quotation marks, points of omission and figures from the pixels, matches notes printed at the end of the book to their markers, and writes a PDF the other scripts can read, plus sheets of what is still in doubt. |
 | `scripts/vision_ocr.swift`, `scripts/spell_check.swift` | Its helpers on macOS, built on first use. |
-| `scripts/pdf_to_html.py` | Reconstructs semantic HTML from the PDF and writes a JSON report of every decision to review (garbled fonts, removed running heads, headings, bookmarks, notes, hyphenation, tables). |
-| `scripts/repair_text_layer.py` | Corrects fonts whose Unicode map contradicts their glyph names (wrong case, small caps) in a copy of the PDF; run automatically by `pdf_to_html.py`. |
+| `scripts/endnotes.py` | Shared by the two scripts around it: splits the printed "Notes" pages into chapters and matches each note to its marker. |
+| `scripts/pdf_to_html.py` | Reconstructs semantic HTML from the PDF (footnotes or endnotes, verse, epigraphs, printed-page anchors, a linked index) and writes a JSON report of every decision to review (garbled fonts, removed running heads, headings, bookmarks, notes, hyphenation, tables). |
+| `scripts/repair_text_layer.py` | Corrects fonts whose Unicode map contradicts their glyph names (wrong case, small caps, raised note numbers) in a copy of the PDF; run automatically by `pdf_to_html.py`. |
 | `scripts/check_text.py` | Compares the HTML with `pdftotext` output to catch dropped, duplicated or glued text. |
-| `scripts/check_structure.py` | Checks the HTML's structure against the PDF: contents and bookmarks vs headings, bibliography and index sections, notes that swallowed text, note numbering, skipped pages and images, missing pages, language. |
+| `scripts/check_structure.py` | Checks the HTML's structure against the PDF: contents and bookmarks vs headings, bibliography and index sections and their entries, notes that swallowed text, note numbering, skipped pages and images, missing pages, language. |
 | `scripts/format_docx.py` | Applies book styles, chapter sections, per-chapter note numbering and custom note marks to Pandoc's DOCX without breaking Word's XML. |
 | `scripts/validate_docx.py` | Checks package integrity, schema order, footnotes, bookmarks and text. |
-| `scripts/polish_epub.py` | Normalises EPUB notes for pop-ups and back links, applies the printed labels, removes Pandoc's empty styles. |
-| `scripts/validate_epub.py` | Checks package, links, notes in both directions, labels, TOC and text (complements epubcheck). |
+| `scripts/polish_epub.py` | Normalises EPUB notes for pop-ups and back links, applies the printed labels, adds the list of printed pages, mends links between chapter files, removes Pandoc's empty styles, makes ids with accents plain, converts CMYK images to RGB, and splits chapter files too long for older readers. |
+| `scripts/validate_epub.py` | Checks package, links, notes in both directions, labels, TOC and text (complements epubcheck), and runs Calibre's own Check Book when Calibre is installed; without it, looks for that list's commonest faults itself. |
+| `scripts/calibre_check.py` | The part that runs inside Calibre, without opening its window. |
+| `references/calibre-checks.md` | Every fault Calibre's Check Book can report, what it does to a reader, whether a conversion can cause it and what prevents it. |
 | `assets/epub.css` | Reflowable book stylesheet. |
 
 The Python scripts use only the standard library.

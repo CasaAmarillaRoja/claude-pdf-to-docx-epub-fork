@@ -123,11 +123,27 @@ def main() -> None:
     html_text = unicodedata.normalize('NFC', ''.join(parser_html.chunks))
     html_words = counter(html_text)
     # pdftotext drops the hyphen of "Anglo-\nNorman"; the HTML keeps it
-    compounds = {re.sub(r'-', '', c).lower() for c in re.findall(r'\w+(?:-\w+)+', html_text)}
+    compounds = set()
+    for compound in re.findall(r'\w+(?:-\w+)+', html_text):
+        parts = compound.lower().split('-')         # half-a-/dozen is read "half-adozen"
+        compounds |= {''.join(parts[i:j]) for i in range(len(parts)) for j in range(i + 2, len(parts) + 1)}
 
+    # "Chapter One" over a group of endnotes goes when its notes move to their chapter
+    group_titles = counter(' '.join(g['title'] for g in report.get('endnote_groups', [])))
     missing = pdf_words - html_words
     extra = html_words - pdf_words
     explained = collections.Counter()
+
+    def large_initials(word: str) -> int:
+        """How often the word follows a large initial: "T" and "he" on a page, "The" in the HTML."""
+        found = 0
+        for number, text in pages:
+            if number in where[word]:
+                for letter in set(re.findall(r'(?m)^\W*([A-ZÀ-ÞŒ])(?=\s|$)', text)):
+                    joined = (letter + word).lower()
+                    found += bool(extra[joined]) and bool(re.search(rf'\b{letter}{re.escape(word)}\b', html_text))
+        return found
+
     unexplained = collections.Counter()
     longer = [w for w in extra if len(w) > 3]
     for word, count in missing.items():
@@ -137,6 +153,10 @@ def main() -> None:
             explained['running heads, slugs, rotated text and text outside the crop box'] += count
         elif GARBLE.search(word) or len(word) == 1:
             explained['garbled or split extraction (font maps, letter-spaced heads)'] += count
+        elif group_titles[word] >= count:
+            explained['titles of the groups of endnotes'] += count
+        elif count <= large_initials(word):
+            explained['words after a large initial'] += count
         elif word in compounds:
             explained['line-end hyphens pdftotext removed but the HTML rightly keeps'] += count
         elif len(word) >= 2 and any(e.startswith(word) or e.endswith(word) for e in longer):

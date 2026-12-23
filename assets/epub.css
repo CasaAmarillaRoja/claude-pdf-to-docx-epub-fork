@@ -4,7 +4,9 @@
  * - no font-family, font-size or colour on body text: the reader's settings
  *   (and night modes) stay in control;
  * - selectors are ordered from least to most specific for every element they
- *   end in, which keeps Calibre's stylelint (no-descending-specificity) quiet;
+ *   end in, which keeps Calibre's stylelint (no-descending-specificity) quiet:
+ *   ".x p" rules first, ".x p + p" and ".x.y p" at the end of the file.
+ *   validate_epub.py fails on any other order;
  * - only standard properties plus the -webkit-/-epub- hyphenation prefixes;
  *   hanging indents use a negative text-indent with a matching padding-left.
  * Class names match the reconstructed HTML and the slugs that polish_epub.py
@@ -215,6 +217,18 @@ hr {
   text-indent: 0;
 }
 
+/* A paragraph printed with a large initial. */
+.opening p {
+  text-indent: 0;
+}
+
+.opening p::first-letter {
+  float: left;
+  font-size: 2.9em;
+  line-height: 0.8;
+  padding: 0.06em 0.06em 0 0;
+}
+
 .chapter-author p {
   text-indent: 0;
   font-style: italic;
@@ -230,6 +244,32 @@ hr {
 .epigraph-source p {
   text-indent: 0;
   font-style: normal;
+  text-align: right;
+}
+
+/* Verse keeps its lines; a line too long for the screen wraps, never hyphenates. */
+.verse {
+  margin: 1em 0 1em 2em;
+}
+
+.verse p {
+  text-indent: 0;
+  text-align: left;
+  -webkit-hyphens: none;
+  -epub-hyphens: none;
+  hyphens: none;
+}
+
+.epigraph.verse {
+  margin: 0 0 2em 25%;
+}
+
+.quote-source {
+  margin: -0.5em 0 1em 0;
+}
+
+.quote-source p {
+  text-indent: 0;
   text-align: right;
 }
 
@@ -283,6 +323,10 @@ hr {
   text-indent: -2em;
   padding-left: 2em;
   text-align: left;
+}
+
+.index-gap p {
+  margin-top: 1em;
 }
 
 .index-sub p {
@@ -345,8 +389,18 @@ aside.footnote p {
   text-align: left;
 }
 
+/* ---------- Paragraph rules with more specific selectors, least specific first ---------- */
+
+.verse p + p {
+  margin-top: 0.8em;
+}
+
 aside.footnote p + p {
   text-indent: 1.5em;
+}
+
+.epigraph.upright p {
+  font-style: normal;
 }
 
 /* ---------- Navigation document ---------- */

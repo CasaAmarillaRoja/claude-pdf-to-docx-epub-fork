@@ -12,7 +12,9 @@ original bytes are kept; only fonts and new maps are appended).
 
 Small-capital glyphs (c.sc, Asmall, ...) are mapped into the Private Use
 Area (U+F700 + the lowercase letter, Adobe's convention) so pdf_to_html.py
-can tell small caps from lowercase; it maps them back.
+can tell small caps from lowercase; it maps them back.  Raised figures
+(one.superior, onesuperior) that extract as "1" are mapped to ¹, so that note
+markers set with them are found.
 
 Usage:
   repair_text_layer.py --pdf book.pdf --out repaired.pdf [--report repairs.json]
@@ -74,6 +76,19 @@ ACCENTS = {'acute': '́', 'grave': '̀', 'circumflex': '̂', 'tilde': '̃',
            'dieresis': '̈', 'ring': '̊', 'cedilla': '̧', 'caron': '̌',
            'macron': '̄', 'breve': '̆', 'ogonek': '̨', 'dotaccent': '̇',
            'hungarumlaut': '̋', 'commaaccent': '̦'}
+
+
+SUPERIORS = '⁰¹²³⁴⁵⁶⁷⁸⁹'
+
+
+def superior_figure(code: int, names: dict[int, str], codec: str | None) -> str | None:
+    """The raised figure a code prints (one.superior, foursuperior, ¹ in WinAnsi), or None."""
+    name = names.get(code)
+    if name is None:
+        text = expected_text(code, names, codec)
+        return text[0] if text and text[0] in SUPERIORS else None
+    match = re.fullmatch(r'(zero|one|two|three|four|five|six|seven|eight|nine)(?:\.?superior|\.sups?)', name)
+    return SUPERIORS[int(AGL[match[1]])] if match else None
 
 
 def glyph_unicode(name: str) -> tuple[str, bool] | None:
@@ -408,7 +423,7 @@ def repair(data: bytes):
     if b'/Encrypt' in data[-4096:] or re.search(rb'/Encrypt\s+\d+\s+\d+\s+R', data):
         raise ValueError('encrypted PDF')
     pdf = PDF(data)
-    report = {'fonts_checked': 0, 'fonts_repaired': [], 'codes_changed': 0, 'smallcap_codes': 0}
+    report = {'fonts_checked': 0, 'fonts_repaired': [], 'codes_changed': 0, 'smallcap_codes': 0, 'superior_codes': 0}
     updates: dict[int, bytes] = {}
     next_number = max(pdf.all_numbers()) + 1
     size_match = re.search(rb'/Size\s+(\d+)', pdf.trailer)
@@ -433,7 +448,13 @@ def repair(data: bytes):
         fixed = dict(current)
         changes = []
         smallcaps = 0
+        superiors = 0
         for code in set(current) | set(names):
+            raised = superior_figure(code, names, codec)
+            if raised and current.get(code) == str(SUPERIORS.index(raised)):
+                fixed[code] = raised        # a note marker that extracts as an ordinary figure
+                superiors += 1
+                continue
             expected = expected_text(code, names, codec)
             if expected is None:
                 continue
@@ -451,7 +472,7 @@ def repair(data: bytes):
             elif len(have or '') == 1 and not have.isalnum() and text.isalnum():
                 fixed[code] = text            # punctuation standing for a letter or digit
                 changes.append((code, have, text))
-        if not changes and not smallcaps:
+        if not changes and not smallcaps and not superiors:
             continue
         key = tuple(sorted(fixed.items()))
         if key not in cmap_cache:
@@ -465,9 +486,10 @@ def repair(data: bytes):
         report['fonts_repaired'].append({
             'object': number, 'font': base.group(1).decode('latin-1') if base else '?',
             'changes': [f'{chr(c) if 32 <= c < 127 else hex(c)}: {h!r} -> {t!r}' for c, h, t in changes[:40]],
-            'smallcap_codes': smallcaps})
+            'smallcap_codes': smallcaps, 'superior_codes': superiors})
         report['codes_changed'] += len(changes)
         report['smallcap_codes'] += smallcaps
+        report['superior_codes'] += superiors
     return pdf, updates, report
 
 

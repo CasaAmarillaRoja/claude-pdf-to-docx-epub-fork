@@ -30,10 +30,13 @@ import collections
 import concurrent.futures as cf
 import csv
 import difflib
+import hashlib
 import html
+import inspect
 import json
 import math
 import os
+import pickle
 import random
 import re
 import shutil
@@ -43,6 +46,8 @@ import sys
 import zlib
 from functools import partial
 from pathlib import Path
+
+import endnotes
 
 HERE = Path(__file__).resolve().parent
 
@@ -87,6 +92,17 @@ def page_file(work: Path, stem: str) -> Path:
 
 def binarize_args(bilevel: bool) -> list[str]:
     return ['-colorspace', 'Gray'] + (['-threshold', '50%'] if bilevel else ['-auto-threshold', 'OTSU'])
+
+
+def ink_args(bilevel: bool, width: int, height: int) -> list[str]:
+    """Black and white for measuring. One threshold for the whole page breaks the hairlines of
+    small figures (a raised 13 falls into four pieces), so ink darker than the paper around it
+    counts too; the page threshold keeps solid blacks solid."""
+    if bilevel:
+        return binarize_args(True)
+    around = ['(', '+clone', '-scale', '2%', '-resize', f'{width}x{height}!', '-evaluate', 'subtract', '6%', ')']
+    return (['-colorspace', 'Gray', '(', '-clone', '0', '-auto-threshold', 'OTSU', ')', '(', '-clone', '0'] + around
+            + ['-compose', 'MinusDst', '-composite', '-threshold', '0', '-negate', ')', '-delete', '0', '-compose', 'Darken', '-composite'])
 
 
 def parse_pbm(data: bytes) -> tuple[int, int, bytes]:
@@ -198,14 +214,23 @@ def extract_images(pdf: Path, work: Path) -> tuple[list[Path], dict[int, bool], 
         page = int(f[0])
         per_page[page] += 1
         bilevel[page] = f[7] == '1'
-        dpi[page] = int(f[12])
+        dpi[page] = max(dpi.get(page, 0), int(f[12]))
     if all(per_page[p] == 1 for p in range(1, pages + 1)):
         subprocess.run(['pdfimages', '-j', '-png', str(pdf), str(img / 'p')], check=True, capture_output=True)     # JPEG stays JPEG
     else:
-        # strips, overlays or vector pages: render instead
-        subprocess.run(['pdftoppm', '-png', '-r', '300', str(pdf), str(img / 'p')], check=True, capture_output=True)
+        # strips, overlays (Internet Archive PDFs lay the ink over a blurred page) or vector
+        # pages: render instead, at the scan's own resolution, one Poppler process per core
+        native = st.median(dpi.values()) if dpi else 300
+        res = int(min(400, max(300, native)))
+        cores = os.cpu_count() or 4
+
+        def render(first: int) -> None:
+            subprocess.run(['pdftoppm', '-png', '-r', str(res), '-f', str(first), '-l', str(min(first + 3, pages)), str(pdf), str(img / 'p')],
+                           check=True, capture_output=True)
+        with cf.ThreadPoolExecutor(cores) as ex:
+            list(ex.map(render, range(1, pages + 1, 4)))
         bilevel = {p: False for p in range(1, pages + 1)}
-        dpi = {p: 300 for p in range(1, pages + 1)}
+        dpi = {p: res for p in range(1, pages + 1)}
     return sorted(img.glob('p-*'), key=lambda p: int(p.stem.split('-')[1])), bilevel, dpi
 
 
@@ -249,7 +274,7 @@ def straighten(job: tuple[str, dict]) -> tuple[str, float]:
     if abs(angle) >= .08:
         subprocess.run(['magick', str(page), '-background', 'white', '-virtual-pixel', 'white', '-interpolate', 'Catrom',
                         '-distort', 'SRT', f'{-angle:.3f}'] + (['-colorspace', 'Gray'] if m['bilevel'] else ['-quality', '92']) + [str(page)], check=True)
-        subprocess.run(['magick', str(page)] + binarize_args(m['bilevel']) + [f'pbm:{bw}'], check=True)
+        subprocess.run(['magick', str(page)] + ink_args(m['bilevel'], m['w'], m['h']) + [f'pbm:{bw}'], check=True)
     return m['stem'], round(angle, 2)
 
 
@@ -287,12 +312,25 @@ def orient(images: dict[int, Path], bilevel: dict[int, bool], dpi: dict[int, int
 def stage_split(pdf: Path, work: Path, only: set[int]) -> tuple[list[dict], float]:
     """With --only, just those PDF pages are prepared, so a trial costs what the trial reads."""
     path = work / 'manifest.json'
+    cleaning = hashlib.sha1(inspect.getsource(ink_args).encode()).hexdigest()
     stamp = [pdf.stat().st_size, int(pdf.stat().st_mtime)]
     if path.exists():
         saved = json.loads(path.read_text())
         if saved['source'] != stamp:
             sys.exit(f'{work} holds the work of another PDF: use a new --work folder')
         if set(saved.get('only') or []) == only or not saved.get('only'):
+            if saved.get('cleaning') != cleaning and (work / 'decisions.json').exists():
+                # answers are filed by position on the page, and cleaning again can move it by a hair
+                print(f'  {work} was made by an earlier version and holds your answers: its page images are kept as they are. '
+                      'For the present cleaning, use a new --work folder')
+            elif saved.get('cleaning') != cleaning:
+                # made by an earlier version: clean its pages again, keep its reading
+                def clean(m: dict) -> None:
+                    page = next((work / 'pages').glob(f"{m['stem']}.*"))
+                    subprocess.run(['magick', str(page)] + ink_args(m['bilevel'], m['w'], m['h']) + [f"pbm:{work / 'bw' / (m['stem'] + '.pbm')}"], check=True)
+                with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
+                    list(ex.map(clean, saved['pages']))
+                path.write_text(json.dumps(dict(saved, cleaning=cleaning)))
             return saved['pages'], saved['unit']
     images, bilevel, dpi = extract_images(pdf, work)
     if only:
@@ -347,7 +385,7 @@ def stage_split(pdf: Path, work: Path, only: set[int]) -> tuple[list[dict], floa
             shutil.copyfile(png, out)
         else:
             subprocess.run(['magick', str(png), '-crop', f"{cw}x{inf['h']}+{x0}+0", '+repage', '-quality', '92', str(out)], check=True)
-        subprocess.run(['magick', str(out)] + binarize_args(bilevel.get(i, False)) + [f"pbm:{work / 'bw' / f'{stem}.pbm'}"], check=True)
+        subprocess.run(['magick', str(out)] + ink_args(bilevel.get(i, False), cw, inf['h']) + [f"pbm:{work / 'bw' / f'{stem}.pbm'}"], check=True)
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
         list(ex.map(cut, cuts))
     # the sample for the x-height: pages spread evenly over the book
@@ -356,7 +394,7 @@ def stage_split(pdf: Path, work: Path, only: set[int]) -> tuple[list[dict], floa
     angles = dict(pool_map(straighten, [(str(work), m) for m in manifest], unit))
     for m in manifest:
         m['skew'] = angles[m['stem']]
-    path.write_text(json.dumps(dict(source=stamp, unit=unit, only=sorted(only), pages=manifest)))
+    path.write_text(json.dumps(dict(source=stamp, cleaning=cleaning, unit=unit, only=sorted(only), pages=manifest)))
     return manifest, unit
 
 
@@ -373,11 +411,12 @@ def helper(work: Path, name: str) -> Path | None:
     return exe if done.returncode == 0 else None
 
 
-# Apple Vision reads 40 pages per process. A batch can hang for good (it did on a whole book
-# in November 2026), so each batch has a time limit; a batch that hangs or fails is read again
+# Apple Vision reads 20 pages per process, three processes at a time (twice as fast as one).
+# A batch can hang for good (it did on a whole book in November 2026), so each has a time limit; a batch that hangs or fails is read again
 # one page at a time, and a page that still cannot be read is left to Tesseract alone, which
 # the vote already handles as a page Vision saw nothing on.
-VISION_BATCH = 40
+VISION_BATCH = 20
+VISION_PROCESSES = 3
 VISION_SECONDS_PER_PAGE = 30     # a page normally takes a few seconds
 VISION_SECONDS_START = 60        # starting the helper and loading the model
 VISION_SECONDS_ALONE = 120
@@ -385,13 +424,13 @@ VISION_SECONDS_ALONE = 120
 
 def run_vision(vision: Path, dv: Path, lang_v: str, todo: list[str]) -> list[str]:
     """Read the pages with Vision; return the stems of the pages it could not read."""
-    missed = []
-    for i in range(0, len(todo), VISION_BATCH):
-        batch = todo[i:i + VISION_BATCH]
+    missed: list[str] = []
+
+    def read_batch(batch: list[str]) -> None:
         try:
             subprocess.run([str(vision), str(dv), lang_v] + batch, check=True, capture_output=True,
                            timeout=VISION_SECONDS_START + VISION_SECONDS_PER_PAGE * len(batch))
-            continue
+            return
         except subprocess.TimeoutExpired:
             sys.stderr.write(f'  vision: a batch of {len(batch)} pages hung; reading them one at a time\n')
         except subprocess.CalledProcessError:
@@ -404,6 +443,9 @@ def run_vision(vision: Path, dv: Path, lang_v: str, todo: list[str]) -> list[str
                 subprocess.run([str(vision), str(dv), lang_v, page], check=True, capture_output=True, timeout=VISION_SECONDS_ALONE)
             except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
                 missed.append(stem)
+    with cf.ThreadPoolExecutor(VISION_PROCESSES) as ex:
+        list(ex.map(read_batch, [todo[i:i + VISION_BATCH] for i in range(0, len(todo), VISION_BATCH)]))
+    missed.sort()
     return missed
 
 
@@ -432,14 +474,17 @@ def stage_read(work: Path, manifest: list[dict], lang_t: str, lang_v: str, use_v
     return vision is not None, missed
 
 
-def read_tesseract(path: Path) -> list[dict]:
+def read_tesseract(path: Path, lang: str = '') -> list[dict]:
     rows = list(csv.DictReader(open(path, encoding='utf8'), delimiter='\t', quoting=csv.QUOTE_NONE))
     lines: dict = {}
     for r in rows:
         if r['level'] != '5' or not (r['text'] or '').strip():
             continue
         key = (r['block_num'], r['par_num'], r['line_num'])
-        lines.setdefault(key, []).append(dict(t=r['text'], x0=int(r['left']), y0=int(r['top']),
+        text = r['text']
+        if lang == 'en':        # the English pronoun: a sans-serif stroke to Tesseract
+            text = re.sub(r"^([‘“'\"(\[]*)[|](?=['’]\w|[,.;:!?…]*$)", r'\1I', text)
+        lines.setdefault(key, []).append(dict(t=text, x0=int(r['left']), y0=int(r['top']),
                                               x1=int(r['left']) + int(r['width']), y1=int(r['top']) + int(r['height']),
                                               conf=float(r['conf'])))
     pieces = []
@@ -478,7 +523,7 @@ def read_vision(path: Path) -> list[dict]:
     return rows
 
 
-TAIL_MARKER = re.compile(r"^(.*?[^\W\d_][.,;:»)]{0,4})[\d°º*!?'’\"”“¹²³½¼¾]+$")
+TAIL_MARKER = re.compile(r"^(.*?[^\W\d_][.,;:»)'’\"”]{0,5})[\d°º*!?'’\"”“¹²³½¼¾¢]+$")
 
 
 def core(token: str) -> str:
@@ -489,7 +534,7 @@ def core(token: str) -> str:
 
 
 def norm(token: str) -> str:
-    return core(token).casefold()
+    return re.sub('[’‘`´]', "'", core(token).casefold())       # Vision writes don't, Tesseract don’t
 
 
 def stage_old_layer(pdf: Path, work: Path) -> dict:
@@ -590,8 +635,8 @@ def settle_form(t: str, v: str, a: str) -> str:
     lead_t, letters_t, tail_t = parts(t)
     lead_v, letters_v, tail_v = parts(v)
     _, letters_a, tail_a = parts(a) if a else ('', '', '')
-    if letters_t == letters_v:
-        letters = letters_t
+    if letters_t == letters_v or letters_t.replace('’', "'") == letters_v.replace('’', "'"):
+        letters = letters_t if '’' in letters_t else letters_v
     elif letters_a in (letters_t, letters_v):
         letters = letters_a
     else:
@@ -663,10 +708,10 @@ def flag_item(stem: str, line_no: int, w: dict, t: str, v: str, old: dict, m: di
                 a=old_words(old, m, (w['x0'], w['y0'], w['x1'], w['y1'])))
 
 
-def stage_vote(work: Path, manifest: list[dict], old: dict, speller: Speller) -> tuple[dict, collections.Counter, list[dict]]:
+def stage_vote(work: Path, manifest: list[dict], old: dict, speller: Speller, lang: str) -> tuple[dict, collections.Counter, list[dict]]:
     book = {}
     for m in manifest:
-        lines = read_tesseract(work / 'ocr_t' / f"{m['stem']}.tsv")
+        lines = read_tesseract(work / 'ocr_t' / f"{m['stem']}.tsv", lang)
         rows = read_vision(work / 'ocr_v' / f"{m['stem']}.jsonl")
         used = set()
         owners = collections.defaultdict(list)
@@ -763,11 +808,24 @@ def stage_vote(work: Path, manifest: list[dict], old: dict, speller: Speller) ->
                 if not s['v']:      # only Tesseract has it
                     stats['only tesseract'] += 1
                     if not line.get('had_v'):      # Vision saw no line here at all
-                        if st.mean(w['conf'] for w in s['t']) < 50 and len(core(t_text)) <= 2:
+                        sure = st.mean(w['conf'] for w in s['t'])
+                        if sure < 50 and len(core(t_text)) <= 2:
+                            continue
+                        real = [x for x in t_text.split() if len(core(x)) >= 3 and valid(x)]
+                        if sure < 75 and len(real) < len(t_text.split()) * .5 and norm(a_text) != norm(t_text):      # specks, a rule, an ornament?
+                            w = dict(t=t_text, x0=box[0], x1=box[2], y0=box[1], y1=box[3], conf=sure)
+                            item = flag_item(stem, line_no, w, t_text, '(noise?)', old, m)
+                            flagged.append(item)
+                            w['flag_id'] = item['id']
+                            out.append(w)
                             continue
                         out.extend(dict(w) for w in s['t'])
                         continue
                     if len(core(t_text)) <= 2 or re.fullmatch(r"[\W\d]*", t_text):
+                        # a short word the old layer read too is a word ("I", "a"), not a speck
+                        if re.search(r'[^\W\d_]', t_text) and (norm(a_text) == norm(t_text) or (core(t_text) == 'I' and a_text in ('|', 'I', '1', 'l'))):
+                            stats['short words only one engine read, kept'] += 1
+                            out.extend(dict(w) for w in s['t'])
                         continue
                     if norm(a_text) == norm(t_text):
                         out.extend(dict(w) for w in s['t'])
@@ -778,7 +836,18 @@ def stage_vote(work: Path, manifest: list[dict], old: dict, speller: Speller) ->
                     w['flag_id'] = item['id']
                     out.append(w)
                     continue
-                choice, why = resolve(t_text, v_text, a_text, valid, vocab)
+                # Vision sets a note marker apart as a word of its own; Tesseract glues it on
+                apart = re.match(r"^(\S*[^\W\d_]\S*)\s+[\d!?°'’\"*¢oOlI]{1,3}$", v_text)
+                if len(s['t']) == 1 and apart and TAIL_MARKER.match(t_text) and norm(apart[1]) == norm(t_text):
+                    stats['same letters, marker apart'] += 1
+                    w = dict(s['t'][0])
+                    w['t'] = settle_form(t_text, apart[1], a_text)
+                    out.append(w)
+                    continue
+                if lang == 'en' and core(v_text) == 'I' and re.fullmatch(r"\W*(?:[1lJ|\]\[!/]|IJ)\W*", t_text):
+                    choice, why = v_text, 'the pronoun I'
+                else:
+                    choice, why = resolve(t_text, v_text, a_text, valid, vocab)
                 stats['disagreed: ' + why] += 1
                 if choice is None:
                     w = dict(t=t_text, x0=box[0], x1=box[2], y0=box[1], y1=box[3], conf=-2)
@@ -873,6 +942,116 @@ def find_figures(cc: list[list[int]], claimed: set[int], w: int, h: int) -> list
     return figures
 
 
+GRID_W, GRID_H = 14, 18
+
+
+def digit_shapes(rows: list[str], box) -> tuple[int, list[dict]]:
+    """The digits of a raised shape, each drawn on a small grid at its own proportions, and the
+    left edge of the first: a closing quotation mark in front of them belongs to the text."""
+    x0, y0, x1, y1 = box[:4]
+    parts = sorted(c for c in components([row[x0:x1] for row in rows[y0:y1]]) if c[4] >= 4)
+    height = y1 - y0
+    while len(parts) > 1 and parts[0][3] <= height * .7 and parts[0][3] - parts[0][1] <= height * .7 and parts[1][0] >= parts[0][2] - 1:
+        parts.pop(0)
+    groups: list[list[int]] = []
+    for c in parts:
+        g = groups[-1] if groups else None
+        # a digit the printing or the scan broke in two: its parts overlap, or together are no wider than one
+        if g and (c[0] < g[2] or (c[0] - g[2] <= height * .4 and c[2] - g[0] <= height * .75)):
+            g[1], g[2], g[3] = min(g[1], c[1]), max(g[2], c[2]), max(g[3], c[3])
+        else:
+            groups.append(c[:4])
+    shapes = []
+    for a, t, b, e in groups:
+        w, h = b - a, e - t
+        scale = max(h / GRID_H, w / GRID_W)
+        left, top = a + w / 2 - scale * GRID_W / 2, t + h / 2 - scale * GRID_H / 2
+        grid = ''
+        for j in range(GRID_H):
+            for i in range(GRID_W):
+                x, y = int(left + (i + .5) * scale), int(top + (j + .5) * scale)
+                grid += rows[y0 + y][x0 + x] if a <= x < b and t <= y < e else '0'
+        shapes.append(dict(w=w, h=h, grid=grid))
+    return x0 + (groups[0][0] if groups else 0), shapes
+
+
+def raised_groups(line: dict, rows: list[str]) -> list[list]:
+    """Every shape as tall as a figure that stands above the letters beside it, for markers that
+    are then read and matched to a list of endnotes: some are not numbers. The letters on both
+    sides give the baseline, because a line near the spine of a book is not straight."""
+    xh = line.get('xh') or u(15)
+    glyphs = sorted(g for g in line['g'] if g[4] >= 4)
+    letters = [g for g in glyphs if g[3] - g[1] >= xh * .8]
+    groups: list[list] = []
+    for g in glyphs:
+        if g[3] - g[1] > xh * 1.35:
+            continue
+        beside = [o for o in letters if o[2] <= g[0] + 1][-4:] + [o for o in letters if o[0] >= g[2] - 1][:4]
+        if len(beside) < 2 or beside[0][0] > g[0]:
+            continue
+        base = st.median(o[3] for o in beside)
+        if not base - xh * 2.2 <= g[1] < g[3] <= base - xh * .28:
+            continue
+        # an accent, the dot of an i or the bow of a ? has the rest of its letter under it
+        if any(o is not g and o[0] < g[2] - 1 and o[2] > g[0] + 1 and o[1] >= g[3] - u(2) and o[3] <= base + xh * .6 and o[3] >= base - xh * .25
+               for o in glyphs):
+            continue
+        k = groups[-1] if groups else None
+        if k and g[0] - k[2] <= xh * .55:
+            k[1], k[2], k[3] = min(k[1], g[1]), max(k[2], g[2]), max(k[3], g[3])
+        else:
+            groups.append(list(g[:4]))
+    result = []
+    for k in groups:
+        if not xh * .62 <= k[3] - k[1] <= xh * 1.35:
+            continue
+        k[0], shapes = digit_shapes(rows, k)
+        if 1 <= len(shapes) <= 3 and k[2] > k[0] and max(shape['h'] for shape in shapes) >= xh * .62:
+            result.append(k + [shapes])
+    return result
+
+
+def learn_digits(marks: list, read: list[str], sure: list[bool]) -> tuple[list[str | None], object]:
+    """Read the raised shapes again with the book's own digits: the markers already read as the
+    number the notes expect show what each digit looks like in this book. Returns the numbers,
+    None where a shape is not clearly one, and a function that says how far a shape is from a
+    given number (1 = as different as two prints of one digit ever are in this book); without
+    enough samples, the readings as they were and None."""
+    samples: list[tuple[str, dict]] = []
+    for (_, _, c), r, ok in zip(marks, read, sure):
+        if ok and len(c[4]) == len(r):
+            samples += [(digit, shape) for digit, shape in zip(r, c[4])]
+    if len({d for d, _ in samples}) < 8 or len(samples) < 40:
+        return list(read), None          # too few to learn from
+    tall = st.median(shape['h'] for _, shape in samples)
+    bits = [(d, int(shape['grid'], 2), shape) for d, shape in samples]
+
+    def nearest(shape: dict) -> list[tuple[int, str]]:
+        g = int(shape['grid'], 2)
+        return sorted((bin(g ^ other).count('1'), d) for d, other, o in bits if o is not shape)[:3]
+    # how far apart two prints of the same digit are in this book
+    own = sorted(nearest(shape)[0][0] for _, shape in samples)
+    limit = own[int(len(own) * .95)] * 1.6
+    result: list[str | None] = []
+    for _, _, c in marks:
+        number = ''
+        for shape in c[4]:
+            near = nearest(shape)
+            if not tall * .8 <= shape['h'] <= tall * 1.25 or near[0][0] > limit:
+                number = None
+                break
+            number += collections.Counter(d for _, d in near).most_common(1)[0][0] if near[0][1] != near[1][1] else near[0][1]
+        result.append(None if not number or len(number) > 3 else number)
+
+    def distance(cluster, number: int) -> float:
+        want = str(number)
+        if len(cluster[4]) != len(want) or not all(tall * .75 <= shape['h'] <= tall * 1.3 for shape in cluster[4]):
+            return 99.0
+        return max(min((bin(int(shape['grid'], 2) ^ other).count('1') for d, other, o in bits if d == digit and o is not shape), default=999)
+                   for digit, shape in zip(want, cluster[4])) / limit
+    return result, distance
+
+
 def measure_page(job: tuple[str, dict, list[dict]]) -> dict:
     work, m, lines = Path(job[0]), job[1], job[2]
     w, h, rows = bit_rows(work / 'bw' / f"{m['stem']}.pbm")
@@ -924,6 +1103,33 @@ def measure_page(job: tuple[str, dict, list[dict]]) -> dict:
         small = collections.Counter(H for H in on_line if l['cap'] and H <= l['cap'] * .8)
         l['xh'] = small.most_common(1)[0][0] if small else (min(on_line) if on_line else None)
         l['markers'] = []
+    # hyphens, en and em dashes, by their length; and large initials the engines may have missed
+    for l in lines:
+        xh = l['xh'] or u(15)
+        l['dashes'] = sorted([c[0], c[2], round((c[2] - c[0]) / xh, 2)] for c in cc
+                             if c[2] - c[0] >= xh * .35 and c[3] - c[1] <= max(4, xh * .3) and (c[2] - c[0]) >= 2 * (c[3] - c[1])
+                             and l['base'] - xh * 1.1 <= (c[1] + c[3]) / 2 <= l['base'] - xh * .2 and l['x0'] - u(6) <= c[0] <= l['x1'] + u(20))
+        # ". . ." at the foot of the line: engines drop some of the points, or close them up
+        points = sorted((c[0], c[2], c[3]) for c in cc if 2 <= c[2] - c[0] <= u(7) and 2 <= c[3] - c[1] <= u(7) and abs(c[3] - l['base']) <= xh * .7
+                        and l['x0'] - u(75) <= c[0] <= l['x1'] + u(60))
+        runs: list[list] = []
+        for x0, x1, foot in points:
+            if runs and abs(foot - runs[-1][-1][2]) <= u(3) and u(6) <= x0 - runs[-1][-1][1] <= u(28) and (len(runs[-1]) < 2 or abs((x0 - runs[-1][-1][0]) - (runs[-1][-1][0] - runs[-1][-2][0])) <= u(5)):
+                runs[-1].append((x0, x1, foot))
+            else:
+                runs.append([(x0, x1, foot)])
+        clear = lambda a, b: not any(c[0] < b - 1 and c[2] > a + 1 and c[3] > l['base'] - xh * .68 and c[1] < l['base'] and u(8) < c[3] - c[1] < u(75) for c in cc)
+        for r in runs:      # the point of a ?, or a full stop under the last letter's arm, is not one of them
+            if len(r) >= 4 and not clear(r[0][0], r[-1][1]):
+                under = [not any(c[0] < q[1] and c[2] > q[0] and l['base'] - xh * 1.5 < c[3] and c[1] < l['base'] - xh * .5 and u(8) < c[3] - c[1] < u(75) for c in cc) for q in (r[0], r[-1])]
+                if not under[1]:
+                    r.pop()
+                if not under[0] and len(r) >= 4 or not clear(r[0][0], r[-1][1]) and clear(r[1][0], r[-1][1]):
+                    r.pop(0)
+        l['ellipses'] = [[r[0][0], r[-1][1], len(r), r[1][0] - r[0][0]] for r in runs if 3 <= len(r) <= 5 and clear(r[0][0], r[-1][1])]
+        tall = [c for c in cc if u(34) <= c[3] - c[1] <= u(110) and c[2] - c[0] <= u(120) and abs(c[1] - l['y0']) <= u(14)
+                and c[3] > l['base'] + u(12) and l['x0'] - u(180) <= c[0] <= l['x0'] + u(60)]
+        l['initial'] = min(tall, key=lambda c: c[0])[:4] if tall else None
     # A marker is a small glyph sitting high beside the text to its left, with nothing right
     # under it (an accent has its letter there). No line finding is needed, so a one-word
     # line at the end of a paragraph is treated like any other.
@@ -952,7 +1158,9 @@ def measure_page(job: tuple[str, dict, list[dict]]) -> dict:
     for c, base in candidates:
         for cluster in clusters:
             k = cluster[0]
-            if abs(cluster[1] - base) <= u(6) and 0 <= c[0] - k[2] <= u(7) and c[1] < k[3] and c[3] > k[1]:
+            # the two digits of an 11 stand further apart than others; the parts of a broken 2 overlap
+            gap = max(u(7), (k[3] - k[1]) * .5)
+            if abs(cluster[1] - base) <= u(6) and c[0] - k[2] <= gap and c[1] < k[3] and c[3] > k[1]:
                 k[2] = max(k[2], c[2]); k[1] = min(k[1], c[1]); k[3] = max(k[3], c[3])
                 break
         else:
@@ -969,9 +1177,11 @@ def measure_page(job: tuple[str, dict, list[dict]]) -> dict:
         if best:
             xh = best[1]['xh'] or u(15)
             if best[1]['base'] - k[3] >= xh * .3 and k[3] - k[1] >= xh * .62:
-                best[1]['markers'].append(k)
+                k[0], shapes = digit_shapes(rows, k)
+                best[1]['markers'].append(k + [shapes])
     for l in body_lines:
         l['markers'].sort(key=lambda k: k[0])
+        l['raised'] = raised_groups(l, rows)
     # pictures, then ink nobody read: nothing may vanish silently
     claimed = {id(g) for l in lines for g in l['g']}
     figures = find_figures(cc, claimed, w, h)
@@ -998,15 +1208,39 @@ def measure_page(job: tuple[str, dict, list[dict]]) -> dict:
                 orphans=orphans, figures=figures, lines=lines)
 
 
+def measure_pages(work: Path, manifest: list[dict], book: dict, unit: float) -> list[dict]:
+    """measure_page for the whole book. It is the slowest step after the reading, and an answer on
+    the sheets changes only its own page, so each page is kept until its words, its image or
+    the measuring code change."""
+    store = work / 'measured'
+    store.mkdir(exist_ok=True)
+    code = ''.join(inspect.getsource(f) for f in (measure_page, components, find_figures, score_slant, raised_groups, digit_shapes))
+    keys = [hashlib.sha1(json.dumps([code, unit, (work / 'bw' / f"{m['stem']}.pbm").stat().st_mtime_ns, m, book[m['stem']]],
+                                    default=str).encode()).hexdigest() for m in manifest]
+    result: list = [None] * len(manifest)
+    for i, m in enumerate(manifest):
+        kept = store / f"{m['stem']}.pickle"
+        if kept.exists():
+            try:
+                key, page = pickle.loads(kept.read_bytes())
+            except (pickle.UnpicklingError, EOFError, ValueError):
+                continue
+            result[i] = page if key == keys[i] else None
+    todo = [i for i, page in enumerate(result) if page is None]
+    if todo:
+        for i, page in zip(todo, pool_map(measure_page, [(str(work), manifest[i], book[manifest[i]['stem']]) for i in todo], unit)):
+            result[i] = page
+            (store / f"{manifest[i]['stem']}.pickle").write_bytes(pickle.dumps((keys[i], page)))
+    return result
+
+
 def score_slant(rows: list[str], words: list[dict]) -> None:
-    """Italic letters line up when sheared back; a Viterbi over the page's words means one
-    short word cannot flip a phrase. Evidence grows with the word's length."""
-    evidence = []
+    """How much better each word's strokes line up when sheared back: about 0.85 for roman
+    letters and 1.1 to 1.4 for italic ones, depending on the typeface."""
     for wd in words:
+        wd['slant'] = None
         x0, x1, y0, y1 = max(wd['x0'], 0), wd['x1'], max(wd['y0'], 0), wd['y1']
-        letters = len(re.sub(r'\W', '', wd['t']))
-        if x1 - x0 < u(6) or y1 <= y0 or letters == 0:
-            evidence.append(0.0)
+        if x1 - x0 < u(6) or y1 <= y0 or not re.search(r'\w', wd['t']):
             continue
         scores = []
         for shear in (0, .08, .16, .24, .32):
@@ -1017,31 +1251,143 @@ def score_slant(rows: list[str], words: list[dict]) -> None:
                     k = m.start() - offset
                     cols[k] = cols.get(k, 0) + 1
             scores.append(sum(v * v for v in cols.values()))
-        evidence.append((max(scores[2:]) / max(scores[0], 1) - 1.09) * min(letters, 8) * 2.2)
-    switch = 1.15
-    cost_roman, cost_italic = 0.0, 0.0
-    back = []
-    for e in evidence:
-        from_roman = (cost_roman, 0) if cost_roman <= cost_italic + switch else (cost_italic + switch, 1)
-        from_italic = (cost_italic, 1) if cost_italic <= cost_roman + switch else (cost_roman + switch, 0)
-        back.append((from_roman[1], from_italic[1]))
-        cost_roman, cost_italic = from_roman[0] + max(e, 0), from_italic[0] + max(-e, 0)
-    state = 0 if cost_roman <= cost_italic else 1
-    for i in range(len(words) - 1, -1, -1):
-        words[i]['italic'] = bool(state)
-        state = back[i][state]
+        wd['slant'] = max(scores[2:]) / max(scores[0], 1)
+
+
+def upright_letters(words: list[tuple[str, float]]) -> dict[str, float]:
+    """What each letter contributes to `slant` when it is upright ("A", "f" and "7" lean by
+    themselves). Fitted on the book's own words; the italic ones, far above, are left out."""
+    forms = collections.defaultdict(list)
+    for form, slant in words:
+        forms[form].append(slant)
+    usual = st.median(s for _, s in words)
+    seen = [(form, min(len(v), 40), st.median(v)) for form, v in forms.items()]
+    own = {c: usual for form in forms for c in form}
+    for _ in range(30):
+        total, weight = collections.defaultdict(float), collections.defaultdict(float)
+        for form, n, slant in seen:
+            off = slant - sum(own[c] for c in form) / len(form)
+            if off <= .16:
+                for c in form:
+                    total[c] += n * max(-.12, off)
+                    weight[c] += n
+        for c in total:
+            own[c] += 1.2 * total[c] / (weight[c] + 3)
+    return own
+
+
+def leaning_letters(words: list[tuple[str, float]], own: dict[str, float], lean: float) -> dict[str, float]:
+    """The same for italic letters, from the words found italic; an "A" hardly changes, and
+    then says nothing. A letter seen too seldom keeps the usual difference."""
+    italic = {c: v + lean for c, v in own.items()}
+    for _ in range(20):
+        total, weight = collections.defaultdict(float), collections.defaultdict(float)
+        for form, slant in words:
+            off = slant - sum(italic[c] for c in form) / len(form)
+            for c in form:
+                total[c] += max(-.25, min(.25, off))
+                weight[c] += 1
+        for c in total:
+            italic[c] += total[c] / (weight[c] + 8)
+    return italic
+
+
+def settle_italics(pages: dict) -> float:
+    """Italic or roman, word by word. Most of a book is roman, so its own letters say what
+    upright looks like; a Viterbi over the page's words means a doubtful short word follows
+    its neighbours, while a longer one can be italic alone ("Foot, *Lives*, p. 49")."""
+    def letters_of(w: dict) -> str:
+        return re.sub(r'[\W_]', '', w['t'])
+
+    lines = [[w for l in pg['lines'] for w in l.get('final') or [] if not w.get('sup')] for pg in pages.values()]
+    known = [(letters_of(w), w['slant']) for words in lines for w in words if w.get('slant') and letters_of(w)]
+
+    def decide(evidence) -> None:
+        switch = 1.15
+        for words in lines:
+            cost_roman, cost_italic = 0.0, 0.0
+            back = []
+            for w in words:
+                e = evidence(w) if w.get('slant') and letters_of(w) else 0.0      # above 0: italic
+                from_roman = (cost_roman, 0) if cost_roman <= cost_italic + switch else (cost_italic + switch, 1)
+                from_italic = (cost_italic, 1) if cost_italic <= cost_roman + switch else (cost_roman + switch, 0)
+                back.append((from_roman[1], from_italic[1]))
+                cost_roman, cost_italic = from_roman[0] + max(e, 0), from_italic[0] + max(-e, 0)
+            state = 0 if cost_roman <= cost_italic else 1
+            for i in range(len(words) - 1, -1, -1):
+                words[i]['italic'] = bool(state)
+                state = back[i][state]
+
+    if len(known) < 2000:                   # a few pages: the raw figure, and a longer run to be sure
+        limit = 1.09
+        longer = [s for form, s in known if len(form) >= 4 and not form.isdigit()]
+        if len(longer) >= 200:
+            usual = st.median(longer)
+            limit = min(limit, usual + max(.12, 4 * st.median(abs(v - usual) for v in longer)))
+        decide(lambda w: (w['slant'] - limit) * min(len(letters_of(w)), 8) * 2.2)
+        return limit
+
+    def expected(w: dict, table: dict[str, float]) -> float:
+        return sum(table[c] for c in letters_of(w)) / len(letters_of(w))
+
+    def capped(w: dict, e: float) -> float:
+        letters = len(letters_of(w))
+        # the shapes of figures, initials and abbreviations differ little. Inside an italic title
+        # they follow it; at its edge (A.D. White, *Warfare of Science*, p. 27) they are upright
+        if re.fullmatch(r'\W*(?:(?:[A-Z]\.\s?)+|(?:pp?|vols?|ff?|nn?|no)\.)\W*', w['t']):
+            return min(max(e * .3, -.5), .2) - 1.0
+        if letters_of(w).isdigit():     # but a title may end in a year
+            return min(max(e * .3, -1.0), .6) - (.3 if re.search(r'\d{4}', w['t']) else .65)
+        most = 1.0 if letters == 1 else 2.0 if letters == 2 else 3.0
+        return min(max(e, -most), most)
+
+    own = upright_letters(known)
+    off = [s - sum(own[c] for c in form) / len(form) for form, s in known if len(form) >= 4]
+    noise = max(1.4826 * st.median(abs(v) for v in off), .01)
+    limit = min(max(5 * noise, .09), .15)
+    decide(lambda w: capped(w, (w['slant'] - expected(w, own) - limit) / noise))
+    found = [(letters_of(w), w['slant']) for words in lines for w in words if w.get('italic') and w.get('slant') and letters_of(w)]
+    if len(found) >= 100:
+        italic = leaning_letters(found, own, st.median(s - sum(own[c] for c in form) / len(form) for form, s in found))
+        spread = 2 * (1.5 * noise) ** 2
+        decide(lambda w: capped(w, ((w['slant'] - expected(w, own)) ** 2 - (w['slant'] - expected(w, italic)) ** 2) / spread))
+    return limit
 
 
 # --------------------------------------------------------------------------
 # Notes: markers become part of the text, numbers come from the printed sequence
 
 def read_marker(work: Path, stem: str, box) -> str:
-    x0, y0, x1, y1 = box
+    x0, y0, x1, y1 = box[:4]
     pad = max(2, int(u(4)))
     crop = subprocess.run(['magick', str(page_file(work, stem)), '-crop', f'{x1 - x0 + 2 * pad}x{y1 - y0 + 2 * pad}+{x0 - pad}+{y0 - pad}',
                            '+repage', '-resize', f'{400 / U:.0f}%', '-bordercolor', 'white', '-border', '30', 'png:-'], capture_output=True).stdout
     return subprocess.run(['tesseract', 'stdin', 'stdout', '--psm', '7', '-c', 'tessedit_char_whitelist=0123456789'],
                           input=crop, capture_output=True).stdout.decode().strip()
+
+
+def quotes_with_marks(pages: dict) -> str:
+    """The closing mark of a book that quotes with raised marks, “ ”, ‘ ’ or „ “; '' with guillemets."""
+    low = sum(len(re.findall('„\\w', w['t'])) for pg in pages.values() for l in pg['lines'] for w in l.get('final') or [])
+    openings = collections.Counter(w['t'][0] for pg in pages.values() for l in pg['lines'] for w in l.get('final') or [] if w['t'][:1] in '«“"‘')
+    double, single = openings['“'] + openings['"'], openings['‘']
+    return '“' if low >= 3 and low > double + single else '' if double + single <= openings['«'] else '’' if single > double else '”'
+
+
+def raised_number(line: dict) -> list[int] | None:
+    """The box of a small raised figure that opens a note line, or None."""
+    shapes = sorted((g for g in line.get('g', []) if g[3] - g[1] >= u(3)), key=lambda g: g[0])
+    xh, base = line.get('xh') or u(15), line.get('base', 0)
+    first = []
+    for g in shapes:
+        if first and g[0] - first[-1][2] > max(u(4), xh * .3):
+            break
+        first.append(g)
+    if not first or len(first) > 3 or len(first) == len(shapes):
+        return None
+    if any(base - g[3] < xh * .3 or not xh * .62 <= g[3] - g[1] <= xh * 1.25 for g in first):
+        return None         # letters stand on the line; a quotation mark is shorter
+    return [min(g[0] for g in first), min(g[1] for g in first), max(g[2] for g in first), max(g[3] for g in first)]
 
 
 def note_starts(notes: list[dict], rule_x: int, expected: int | None) -> list[tuple[dict, int | None]]:
@@ -1057,25 +1403,212 @@ def note_starts(notes: list[dict], rule_x: int, expected: int | None) -> list[tu
     return starts
 
 
-def attach_markers(pages: dict, manifest: list[dict], stats: collections.Counter, work: Path, lang: str) -> list:
+def running_head(lines: list[dict], height: float) -> list[dict]:
+    """The first line of a page (folio and title may be two pieces) when it stands well apart."""
+    if not lines or lines[0]['y0'] > height * .15:
+        return []
+    tops = [l for l in lines if l['y0'] <= lines[0]['y0'] + u(12)]
+    rest = [l for l in lines if l['y0'] > lines[0]['y0'] + u(12)]
+    steps = sorted(b['y0'] - a['y0'] for a, b in zip(rest, rest[1:]) if b['y0'] - a['y0'] > u(12))
+    if not steps or min(l['y0'] for l in rest) - lines[0]['y0'] <= steps[len(steps) // 2] * 1.3:
+        return []
+    return tops
+
+
+def endnote_groups(manifest: list[dict], pages: dict, endnote_pages: set[int]) -> tuple[list[dict], list[dict]]:
+    """The notes printed at the end of the book, chapter by chapter, with their numbers put
+    right from the sequence. Returns the groups and the lines their indexes point to."""
+    lines, texts = [], []
+    for m in manifest:
+        if m['pdf'] not in endnote_pages:
+            continue
+        ls = sorted((l for l in pages[m['stem']]['lines'] if l.get('final')), key=lambda l: (l['y0'], l['x0']))
+        full = [l for l in ls if len(l['final']) >= 5]
+        left = min((l['x0'] for l in full), default=0)
+        head = running_head(ls, pages[m['stem']]['h'])
+        for l in ls:
+            if any(l is o for o in head):
+                continue
+            lines.append(dict(l=l, stem=m['stem']))
+            texts.append((' '.join(w['t'] for w in l['final']), l['x0'] - left))
+    groups = endnotes.parse(texts, u(40))
+    for g in groups:
+        g['title'] = ' '.join(texts[i][0] for i in g['title'])
+        for number, at in g['notes']:
+            first = lines[at[0]]['l']['final'][0]
+            first['t'], first['italic'] = f'{number}.', False
+    return groups, lines
+
+
+def attach_endnote_markers(pages: dict, manifest: list[dict], stats: collections.Counter, work: Path, lang: str,
+                           endnote_pages: set[int], decisions: dict, keep_quotes: str) -> tuple[list, list[dict]]:
+    """Markers of notes printed at the end of the book: no page can vouch for its own markers,
+    so all of them are matched at once against the numbers printed in the notes."""
+    groups, _ = endnote_groups(manifest, pages, endnote_pages)
+    flat = [(g, number) for g in groups for number, _ in g['notes']]
+    marks = []
+    for m in manifest:
+        pg = pages[m['stem']]
+        if m['pdf'] >= min(endnote_pages) or any(l.get('note') for l in pg['lines'] if l.get('final')):
+            continue
+        for l in sorted((l for l in pg['lines'] if l.get('final')), key=lambda l: (l['base'], l['x0'])):
+            for c in l.get('raised', []):
+                marks.append((m['stem'], l, c))
+    with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
+        read = list(ex.map(lambda mark: read_marker(work, mark[0], mark[2]), marks))
+    fids = [f'mark-{stem}-{c[0]}-{c[1]}' for stem, _, c in marks]
+    numbers = [n for _, n in flat]
+    first = endnotes.align(read, numbers)
+    learnt, distance = learn_digits(marks, read, [at is not None and r == str(numbers[at]) for r, at in zip(read, first)])
+    read = [decisions.get(f, r) for f, r in zip(fids, learnt)]
+    stats['raised shapes that are no number'] = sum(r is None for r in read)
+    kept = [i for i, r in enumerate(read) if r is not None and decisions.get(fids[i]) != '']      # "" deletes it for good
+    matched: list[int | None] = [None] * len(marks)
+    for i, at in zip(kept, endnotes.align([read[i] for i in kept], numbers, exact=distance is not None)):
+        matched[i] = at
+    if distance:
+        # a note still without a marker: the shape between its neighbours' markers that looks most like its number
+        where = {at: i for i, at in enumerate(matched) if at is not None}
+        for at, number in enumerate(numbers):
+            if at in where:
+                continue
+            low = max((i for a, i in where.items() if a < at), default=-1)
+            high = min((i for a, i in where.items() if a > at), default=len(marks))
+            best = min(((distance(marks[i][2], number), i) for i in range(low + 1, high) if fids[i] not in decisions), default=(99.0, 0))
+            if best[0] <= 1.8:
+                matched[best[1]] = at
+                where[at] = best[1]
+    (work / 'markers.json').write_text(json.dumps([dict(stem=stem, box=list(c[:4]), read=r, note=flat[at][1] if at is not None else None,
+                                                        chapter=flat[at][0]['title'] if at is not None else None)
+                                                   for (stem, _, c), r, at in zip(marks, read, matched)], indent=0))
+    problems, items = [], []
+    for g in groups:
+        for number in endnotes.missing_numbers(g['notes']):
+            problems.append((g['title'], 'the notes jump over this number: it was misread, and its text is joined to the note before', number))
+    for (stem, l, c), r, at, fid in zip(marks, read, matched, fids):
+        if at is None:
+            if r is None:
+                continue
+            stats['raised shapes that fit no endnote'] += 1
+            if r and fid not in decisions:
+                items.append(dict(id=fid, stem=stem, box=list(c[:4]), t=r, v='(marker?)', a=''))
+            continue
+        label = str(flat[at][1])
+        if r != label:
+            stats['markers read from the sequence of the endnotes'] += 1
+            if fid not in decisions:
+                items.append(dict(id=fid, stem=stem, box=list(c[:4]), t=label, v='(marker?)', a=r))
+        insert_marker(l, c, label, stats, keep_quotes, False)
+    found = {at: stem for (stem, _, _), at in zip(marks, matched) if at is not None}
+    for at, number in enumerate(numbers):
+        # markers too faint to find, placed by hand: {"add 0055S 7": "him’,"} puts note 7 after that text
+        for m in manifest:
+            after = decisions.get(f"add {m['stem']} {number}")
+            if at in found or not after:
+                continue
+            near = [found[k] for k in (max((k for k in found if k < at), default=None), min((k for k in found if k > at), default=None)) if k is not None]
+            if near and not min(near) <= m['stem'] <= max(near):
+                continue          # the same number in another chapter
+            if add_marker(pages[m['stem']], after, str(number)):
+                found[at] = m['stem']
+                stats['markers placed by hand'] += 1
+            else:
+                problems.append((m['stem'], 'the text given for this marker is not on the page, or more than once: give a word or two more before it', after, number))
+    for at, (g, number) in enumerate(flat):
+        if at not in found:
+            before = next((found[k] for k in range(at - 1, -1, -1) if k in found), '')
+            after = next((found[k] for k in range(at + 1, len(flat)) if k in found), '')
+            problems.append((f'{before}..{after}', 'endnote with no marker found; find it and answer {"add PAGE NUMBER": "text before it"}', g['title'], number))
+    stats['endnotes'] = len(flat)
+    stats['endnotes with a marker'] = len(found)
+    print('  endnotes by chapter: ' + '; '.join(f"{g['title'] or '?'} {g['notes'][-1][0]}" for g in groups))
+    return problems, items
+
+
+def add_marker(pg: dict, after: str, label: str) -> bool:
+    """Put a marker after the words `after`, as printed ("him’," or "Countess of S."). Words are
+    compared by their letters and figures, because the engines read the marker itself as junk
+    ("him’,’", "S.21"); the last one becomes what the answer says, and a closing bracket or
+    stop that the word has beyond it follows the marker."""
+    def key(text: str) -> str:
+        return re.sub(r'[\W_]', '', text).casefold()
+
+    *before, last = after.split() or ['']
+    if not key(last):
+        return False
+    words = [(l, i) for l in pg['lines'] for i, w in enumerate(l.get('final') or []) if not w.get('sup')]
+    places = []
+    for n, (l, i) in enumerate(words):
+        extra = key(l['final'][i]['t'])[len(key(last)):]
+        if key(l['final'][i]['t']).startswith(key(last)) and (not extra or extra == label or re.fullmatch(r'[\dloiºª]{1,2}', extra)) \
+                and (not before or [key(x['final'][j]['t']) for x, j in words[max(0, n - len(before)):n]] == [key(b) for b in before]):
+            places.append((l, i, bool(extra)))
+    if len(places) > 1:       # several such words: the one with the marker's remains, or with the same punctuation
+        places = [p for p in places if p[2]] or [p for p in places if p[0]['final'][p[1]]['t'].startswith(last)]
+    if len(places) != 1:
+        return False
+    l, i, _ = places[0]
+    w = l['final'][i]
+    beyond = re.search(r'[)\],;:]+$', w['t'])
+    rest = beyond[0] if beyond and not last.endswith(beyond[0]) else ''
+    w['t'] = last
+    width = max(4, int(u(8)))
+    x1 = w['x1'] if not rest else w['x1'] - width
+    top = int(l['base'] - (l.get('xh') or u(15)) * 1.7)
+    bottom = int(l['base'] - (l.get('xh') or u(15)) * .6)
+    new = [dict(t=label, x0=x1, x1=x1 + width, y0=top, y1=bottom, conf=100, sup=True, italic=False, sup_bottom=bottom)]
+    if rest:
+        new.append(dict(w, t=rest, x0=x1 + width, x1=x1 + 2 * width, glue=True))
+    l['final'][i + 1:i + 1] = new
+    return True
+
+
+def attach_markers(pages: dict, manifest: list[dict], stats: collections.Counter, work: Path, lang: str,
+                   endnote_pages: set[int]) -> list:
     expected = None
     problems = []
-    openings = collections.Counter(w['t'][0] for pg in pages.values() for l in pg['lines'] for w in l.get('final') or [] if w['t'][:1] in '«“"')
-    keep_quotes = openings['“'] + openings['"'] > openings['«']
+    keep_quotes = quotes_with_marks(pages)
     for m in manifest:
         stem = m['stem']
         pg = pages[stem]
         lines = [l for l in pg['lines'] if l.get('final')]
         body = [l for l in lines if not l.get('note')]
         notes = [l for l in lines if l.get('note')]
+        # two short notes can share a line, and a tilted page puts the right-hand one first
+        level = []
+        for l in sorted(notes, key=lambda l: l.get('base', l['y1'])):
+            if level and abs(l.get('base', l['y1']) - level[-1][0].get('base', level[-1][0]['y1'])) <= u(8):
+                level[-1].append(l)
+            else:
+                level.append([l])
+        notes = [l for group in level for l in sorted(group, key=lambda l: l['x0'])]
         rule_x = pg.get('rule_x')
         if rule_x is None:
             rule_x = min((l['x0'] for l in notes), default=0)
         marks = [(l, c) for l in body for c in l.get('markers', [])]
         if not notes:       # no notes on the page: a raised shape here is not a marker
-            stats['raised shapes ignored on pages without notes'] += len(marks)
+            if not endnote_pages:
+                stats['raised shapes ignored on pages without notes'] += len(marks)
             continue
         starts = note_starts(notes, rule_x, expected)
+        # some books number their notes with a raised figure, as in the text: engines read it as a
+        # quotation mark or ?, so it is read on its own
+        raised = [(l, raised_number(l)) for l in notes]
+        raised = [(l, c) for l, c in raised if c]
+        if raised and len(starts) != len(marks) and len(raised) > len(starts):
+            starts = []
+            for l, c in raised:
+                read = str(read_marker(work, stem, c) or '')
+                starts.append((l, int(read) if read.isdigit() else None))
+                head = l['final'][0]
+                if head['x0'] < c[2] and not re.search(r'[^\W\d_]', head['t']):
+                    if head['x1'] <= c[2] + (l.get('xh') or u(15)) * .5 and len(l['final']) > 1:
+                        l['final'].pop(0)       # its misreading
+                    else:       # taken into the word that follows: "21745," is 2 and 1745
+                        head['t'] = re.sub(rf"^(?:{re.escape(read)}(?=\d{{4}}|\D)|['’‘\"“”?!*°|]+)", '', head['t'], count=1) if read else head['t']
+                        head['x0'] = max(head['x0'], int(c[2]) + 1)
+                l['final'].insert(0, dict(l['final'][0], t=read or '?', x0=int(c[0]), x1=int(c[2]), italic=False, own=True))
+            stats['notes with a raised number'] += len(raised)
         # a paragraph inside a note is indented too, but starts with no number
         if len(starts) > len(marks):
             starts = [s for s in starts if s[1] is not None or re.match(r"^[\dlIOoSsZzBAgbGi(]{1,3}[.,:;]?$", s[0]['final'][0]['t'])] or starts
@@ -1091,7 +1624,7 @@ def attach_markers(pages: dict, manifest: list[dict], stats: collections.Counter
             if n != want:
                 stats['note numbers corrected from the sequence'] += 1
             first = l['final'][0]
-            if n is None and not re.match(r"^[\dlIOoSsZzBAgbGi(]{1,3}[.,:;]?$", first['t']):
+            if n is None and not first.get('own') and not re.match(r"^[\dlIOoSsZzBAgbGi(]{1,3}[.,:;]?$", first['t']):
                 stats['note numbers restored'] += 1
                 l['final'].insert(0, dict(first, t=f'{want}.', x0=int(first['x0'] - u(30)), x1=int(first['x0'] - u(6)), italic=False))
             else:
@@ -1125,14 +1658,34 @@ def attach_markers(pages: dict, manifest: list[dict], stats: collections.Counter
     return problems
 
 
-def insert_marker(line: dict, cluster, label: str, stats: collections.Counter, keep_quotes: bool, no_opening_mark: bool) -> None:
-    x0, y0, x1, y1 = cluster
+def insert_marker(line: dict, cluster, label: str, stats: collections.Counter, keep_quotes: str, no_opening_mark: bool) -> None:
+    single_or_double = keep_quotes or '”'
+    closers = "\"”’" + ('“' if keep_quotes == '“' else '')        # „Heimat“
+    x0, y0, x1, y1 = cluster[:4]
     words = line['final']
     index = 0
     for i, w in enumerate(words):
         if w['x0'] < x0:
             index = i
+    # the marker, misread, may also stand as a word of its own ("themselves.’ !4") …
+    if index and re.fullmatch(r"[\d'’!|°ºª*^~¢]{2,3}", words[index]['t']) and not words[index]['t'].isdigit() and words[index]['t'][-1] == label[-1] and words[index]['x1'] > (x0 + x1) / 2:
+        words.pop(index)
+        index -= 1
     w = words[index]
+    # … or have been taken into the word, with a mark or two ("writer22", "babies!’3.", "said!5")
+    word, after = re.match(r'^(.*?)([)\];:,]*)$', w['t'], re.S).groups()
+    kept = re.sub(r'(?<=[’”])[!*]+$', '', word)
+    if label.isdigit():
+        # a lone digit is only removed after a mark: "in 178" + 3 is no marker
+        glued = r'^(.*[^\d\s])' if len(label) > 1 else r'^(.*[^\W\d_][’”.,!?;:]+)'
+        stuck = re.search(glued + label + r"[.’'”\"!]*$", kept) or re.search(r"^(.*[^\W\d_][’”.,]*)!" + label[-1] + '$', kept)
+        if not stuck and set(label) == {'1'} and (len(label) > 1 or kept.endswith('’!')):
+            stuck = re.search(r"^(.*[^\W\d_][’”.,]*)!{%d}$" % len(label), kept)
+        if stuck and re.search(r'[^\W\d_]', stuck[1]):
+            kept = stuck[1]
+    if kept and kept != word:
+        w['t'] = kept + after
+        stats['marker junk removed from a word'] += 1
     base = line.get('base', 0)
     xh = line.get('xh') or u(15)
     if w['x1'] >= x0 - u(2):
@@ -1140,25 +1693,33 @@ def insert_marker(line: dict, cluster, label: str, stats: collections.Counter, k
         # “ ” a real closing mark shows in the pixels as a small raised shape before the marker.
         raised = keep_quotes and any(g[2] <= x0 + 1 and g[0] >= w['x0'] and x0 - g[2] <= u(16) and base - g[3] >= xh * .35 and g[3] - g[1] < xh * .62
                                      for g in line.get('g', []))
-        after_punctuation = re.match(r"^(.*?[.,;:»)])[\d'’‘`\"”“|°ºª*^~+®!?]+$", w['t'], flags=re.S)
-        cleaned = after_punctuation[1] if after_punctuation else re.sub(r"[\d'’‘`\"”“|°ºª*^~+®]+$", '', w['t'])
-        if raised and cleaned != w['t'] and re.search(r"[\"”’]", w['t']):
-            cleaned += '”'
+        after_punctuation = re.match(r"^(.*?[.,;:»)])[\d'’‘`\"”“|°ºª*^~+®!?¢]+$", w['t'], flags=re.S)
+        cleaned = after_punctuation[1] if after_punctuation else re.sub(r"[\d'’‘`\"”“|°ºª*^~+®¢]+$", '', w['t'])
+        if raised and cleaned != w['t'] and re.search(f'[{closers}]', w['t']) and not re.search(f"['{closers}][.,;:)!?]*$", cleaned):
+            cleaned += single_or_double
         # a full stop and a marker read together as ! or ?: Spanish would have opened the
         # question, and elsewhere the shape before the marker decides
         before = [g for g in line.get('g', []) if g[2] <= x0 + 1 and g[0] >= w['x0'] and g[3] - g[1] >= 2]
         if re.search(r'[!?]+$', cleaned):
-            last = max(before, key=lambda g: g[2]) if before else None
-            if no_opening_mark or (last and last[3] - last[1] <= u(8) and last[2] - last[0] <= u(7)):
+            # a real ? or ! is a tall shape with a point under it
+            points = [g for g in before if g[3] - g[1] <= u(8) and g[2] - g[0] <= u(8) and abs(g[3] - base) <= u(6) and x0 - g[2] <= u(18)]
+            real = any(o[0] < p[2] and o[2] > p[0] and o[3] <= p[1] + u(2) and o[3] - o[1] >= xh * .8 for p in points for o in before)
+            if no_opening_mark or not real:
                 cleaned = re.sub(r'[!?]+$', '', cleaned)
         if cleaned and cleaned != w['t']:
             stats['marker junk removed from a word'] += 1
             w['t'] = cleaned
+        # a bracket or comma printed after the marker: (‘ . . . half the expence’5). He
+        after = len({g[0] for g in line.get('g', []) if g[0] >= x1 - 1 and g[2] <= w['x1'] + u(3) and g[3] - g[1] >= 2})
+        closing = re.search(r'[)\].,;:]{1,%d}$' % after, w['t']) if after and w['x1'] > x1 + u(1) else None
+        if closing and closing.start() > 0:
+            w['t'] = w['t'][:closing.start()]
+            words.insert(index + 1, dict(w, t=closing[0], x0=x1 + 1, x1=max(w['x1'], x1 + 2)))
         w['x1'] = min(w['x1'], x0 - 1)
         if w['x1'] <= w['x0']:
             w['x1'] = w['x0'] + int(u(4))
     # the engines often lose a full stop or comma beside a marker; the pixels still show it
-    if not re.search(r'[.,;:»)\]!?"”]$', w['t']):
+    if not re.search(r'[.,;:»)\]!?"”]$|[.,;:!?][’\']$', w['t']) and not (keep_quotes == '“' and w['t'].endswith('“')):
         for g in line.get('g', []):
             if g[2] <= x0 + 1 and x0 - g[2] <= u(14) and g[3] - g[1] <= u(8) and g[2] - g[0] <= u(7) and abs(g[3] - base) <= u(6) and g[0] >= w['x0']:
                 w['t'] += ',' if g[3] > base + u(2) else '.'
@@ -1206,6 +1767,448 @@ def keep_figures(work: Path, manifest: list[dict], pages: dict, decisions: dict)
                             '-resize', '500x500>', str(work / 'figures' / f'{fid}.png')], capture_output=True)
         pg['figures'] = remaining
     return kept
+
+
+def dash_limits(pages: dict) -> tuple[float, float, float]:
+    """Where, in x-heights, a hyphen ends and an en dash begins, an en dash ends and an em dash
+    begins, and a doubled em dash begins. The usual limits serve most typefaces; a book whose own
+    hyphens or dashes do not fit them (a typewriter face, or one with short em dashes) sets its own."""
+    hyphens, longer = [], []
+    for pg in pages.values():
+        for l in pg['lines']:
+            words = l.get('final') or []
+            for x0, x1, length in l.get('dashes') or []:
+                w = next((w for w in words if w['x0'] - u(3) <= (x0 + x1) / 2 <= w['x1'] + u(3)), None)
+                if w is None:
+                    continue
+                read = re.findall('[-–—]+', w['t'])
+                # inside a word, or where the line breaks one
+                if len(read) == 1 and re.search(r'[^\W\d_][-–—][^\W\d_]', w['t']) or w is words[-1] and re.search(r'[^\W\d_][-¬]$', w['t']):
+                    hyphens.append(length)
+                else:
+                    longer.append((length, read[0] if len(read) == 1 else ''))
+    first, second, double = .66, 1.65, 3.2
+    hyphen = st.median(hyphens) if len(hyphens) >= 5 else None
+    # most dashes inside words are hyphens, unless the book joins its em dashes to the words
+    if hyphen and hyphen > first * .9 and sum(abs(x - hyphen) <= hyphen * .15 for x in hyphens) >= len(hyphens) * .6 and hyphen < 1.25:
+        above = [x for x, _ in longer if x > hyphen * 1.35]
+        first = (hyphen * st.median(sorted(above)[:max(1, len(above) // 2)])) ** .5 if len(above) >= 3 else hyphen * 1.4
+    between = [(x, r) for x, r in longer if max(first, 1.3) <= x < 1.9]
+    short = [x for x, _ in longer if first <= x < 1.3]
+    long = [x for x, _ in longer if 1.9 <= x < 3.2]
+    if len(between) >= 3:
+        middle = st.median(x for x, _ in between)
+        read_em, read_en = (sum(r == d for _, r in between) for d in '—–')
+        em = None
+        if len(short) >= 3 and middle >= st.median(short) * 1.35:       # the longer of two
+            em = True
+        elif len(long) >= 3 and st.median(long) >= middle * 1.35:       # the shorter of two
+            em = False
+        elif len(between) > len(short) + len(long) and read_em != read_en:      # one length only: the engines say which
+            em = read_em > read_en
+        if em is not None:
+            second = max(first, middle * .85) if em else middle * 1.25
+            double = middle * 1.7 if em else double
+    return first, second, double
+
+
+def settle_dashes(pages: dict, stats: collections.Counter) -> list[tuple[str, str, str]]:
+    """Engines mix up the hyphen, the en dash (1790–1810, or – as here – spaced) and the em dash;
+    their length on the page, in x-heights, tells them apart. Returns the changes."""
+    first, second, double = dash_limits(pages)
+    changes = []
+    for stem, pg in pages.items():
+        for l in pg['lines']:
+            found = l.get('dashes') or []
+            # a dash read alone has a box of its own size, even where the line's tilt hid it
+            alone = [[w['x0'], w['x1'], round((w['x1'] - w['x0']) / (l.get('xh') or u(15)), 2)] for w in l.get('final') or []
+                     if re.fullmatch('[-–—]+', w['t']) and w['y1'] - w['y0'] <= (l.get('xh') or u(15)) * .35
+                     and not any(d[0] < w['x1'] and d[1] > w['x0'] for d in found)]
+            found = sorted(found + alone)
+            runs = [(w, r) for w in l.get('final') or [] if not w.get('sup') for r in re.finditer('[-–—]+|^~$', w['t'])]
+            if not runs or not found:
+                continue
+            here = lambda w, d: w['x0'] - u(8) <= (d[0] + d[1]) / 2 <= w['x1'] + u(8)
+            if len(runs) == len(found) and all(here(w, d) for (w, _), d in zip(runs, found)):
+                pairs = list(zip(runs, found))
+            else:
+                pairs = []
+                for w, r in runs:
+                    inside = [d for d in found if w['x0'] - u(3) <= (d[0] + d[1]) / 2 <= w['x1'] + u(3)]
+                    if len(inside) == 1 and len(re.findall('[-–—]+', w['t'])) == 1:
+                        pairs.append(((w, r), inside[0]))
+            for (w, r), (_, _, length) in sorted(pairs, key=lambda p: -p[0][1].start()):
+                dash = '-' if length < first else '–' if length < second else '—' if length < double else '——'
+                if dash != r[0]:
+                    stats[f'dashes read as {r[0]}, printed as {dash}'] += 1
+                    old = w['t']
+                    w['t'] = w['t'][:r.start()] + dash + w['t'][r.end():]
+                    changes.append((stem, old, w['t']))
+    return changes
+
+
+def settle_dash_spaces(pages: dict, stats: collections.Counter) -> None:
+    """Two habits of the book complete what could not be measured: ranges of figures all take
+    the same dash, and a dash used between words – like this – has a space on both sides."""
+    words = [w for pg in pages.values() for l in pg['lines'] for w in l.get('final') or [] if not w.get('sup')]
+    ranges = collections.Counter(d for w in words for d in re.findall(r'(?<=\d)[-–](?=\d)', w['t']))
+    every_range = ranges['–'] >= 5 * max(1, ranges['-'] // 2) and ranges['–'] > ranges['-'] * 2
+    def is_range(m: re.Match, before: str) -> bool:
+        """Pages or years, not an ISSN, a telephone number or a shelf mark."""
+        low, high = m[1], m[2]
+        return not (low.startswith('0') or high.startswith('0') and len(high) > 2 or len(high) == len(low) and int(high) <= int(low)
+                    or re.search(r'(?i)^\W*(?:issn|isbn|e-?issn|tel|tél|fax|doi|phone|ref|ms|mss)\b', before))
+
+    alone = sum(w['t'] == '–' for w in words)
+    joined = sum(bool(re.search(r'[^\W\d_]–[^\W\d_]', w['t'])) for w in words)
+    for before, w in zip([dict(t='')] + words, words):
+        if every_range and re.search(r'\d-\d', w['t']) and not re.search(r'\d-\d+-\d', w['t']):      # not an ISBN
+            t = re.sub(r'(?<!\d)(\d+)-(\d+)', lambda m: f'{m[1]}–{m[2]}' if is_range(m, before['t']) else m[0], w['t'])
+            stats['ranges given the dash of the others'] += t != w['t']
+            w['t'] = t
+        if alone >= 20 and alone > joined * 5:
+            t = re.sub(r'^–(?=[‘“(]?[^\W\d_])', '– ', w['t'])
+            t = re.sub(r'(?<=[^\W\d_])–$|(?<=[,;’”)])–$', ' –', t)
+            if t != w['t']:
+                stats['dashes given their second space'] += 1
+                w['t'] = t
+    if alone >= 20 and alone > joined * 5:
+        return
+    # "él —." : no word space before the dash on the page, so none in the text
+    for pg in pages.values():
+        for l in pg['lines']:
+            words = l.get('final') or []
+            close = (l.get('xh') or u(15)) * .4
+            for i in range(len(words) - 1, 0, -1):
+                w, last = words[i], words[i - 1]
+                ink = next((d[0] for d in l.get('dashes') or [] if abs(d[0] - w['x0']) <= u(12)), None)
+                if (ink is not None and re.fullmatch(r'[–—][.,;:!?»”)]*', w['t']) and not w.get('sup') and not last.get('sup')
+                        and re.search(r'[\w.…!?»”)]$', last['t']) and 0 <= ink - last['x1'] <= close):
+                    last['t'], last['x1'] = last['t'] + w['t'], w['x1']
+                    words.pop(i)
+                    stats['dashes joined to their word'] += 1
+
+
+def points_are_spaced(pages: dict, lang: str) -> bool:
+    """Whether the book prints ". . ." or "…". The gap tells, in x-heights, except where a wide …
+    and narrow spaces overlap: there the spaced form is taken in English, whose printers use it."""
+    steps = [step / (l.get('xh') or u(15)) for pg in pages.values() for l in pg['lines'] for _, _, _, step in l.get('ellipses') or []]
+    usual = st.median(steps) if steps else 0
+    return usual >= .95 or usual > .72 and lang == 'en'
+
+
+def close_ellipses(pages: dict, stats: collections.Counter) -> None:
+    """In a book that prints "…", every reading of it ("...", ". .", points lost) is that one sign."""
+    for pg in pages.values():
+        for l in pg['lines']:
+            words = l.get('final') or []
+            for x0, x1, count, _ in l.get('ellipses') or []:
+                sign = '…' if count == 3 else '.…' if count == 4 else '…' * (count // 3)
+                near = [w for w in words if not w.get('sup') and w['x0'] <= x1 + u(3) and w['x1'] >= x0 - (l.get('xh') or u(15)) * .6]
+                pointed = [w for w in near if re.search(r'…|\.\s?\.', w['t'])]
+                old = [w['t'] for w in near]
+                if pointed:
+                    w = pointed[0]
+                    w['t'] = re.sub(r'\.?…|\.(?:\s?\.)+', sign, w['t'], count=1)
+                elif near and near[0]['x1'] <= x1 + u(3):      # no engine read them: after their word
+                    near[0]['t'] = re.sub(r'\.$', '', near[0]['t']) + sign
+                elif not near:      # apart from both words, and no engine read it
+                    at = next((i for i, w in enumerate(words) if w['x0'] > x1), len(words))
+                    words.insert(at, dict(t=sign, x0=x0, x1=x1, y0=l['y0'], y1=l['y1'], conf=100, italic=False))
+                    near = words[at:at + 1]
+                stats['points of omission set as printed'] += old != [w['t'] for w in near]
+
+
+def settle_ellipses(pages: dict, stats: collections.Counter, lang: str) -> None:
+    """Spaced points are counted on the page. A first point close to its word is a full stop."""
+    if not points_are_spaced(pages, lang):
+        close_ellipses(pages, stats)
+        return
+    for pg in pages.values():
+        for l in pg['lines']:
+            for x0, x1, count, step in l.get('ellipses') or []:
+                words = l.get('final') or []
+                spaced = ' '.join('.' * min(count, 3))
+                whole = next((w for w in words if w['x0'] < x0 and w['x1'] > x1 - step and re.search(r'[\[(][.…\s]+[\])]', w['t'])), None)
+                if whole:       # [. . .] read as one word
+                    whole['t'] = re.sub(r'(?<=[\[(])[.…\s]+(?=[\])])', spaced, whole['t'])
+                    stats['points of omission set as printed'] += 1
+                    continue
+                # "hola . . . adiós" read as one word
+                joined = next((w for w in words if not w.get('sup') and w['x0'] < x0 - u(3) and w['x1'] > x1 + u(3)
+                               and re.search(r'\w\s*(?:…|\.(?:\s?\.)+)\s*\W?\w', w['t'])), None)
+                if joined:
+                    joined['t'] = re.sub(r'(?<=\w)\s*(?:…|\.(?:\s?\.)+)\s*(?=\W?\w)', ('' if count == 4 else ' ') + ' '.join('.' * count) + ' ', joined['t'], count=1)
+                    stats['points of omission set as printed'] += 1
+                    continue
+                before = [w for w in words if not w.get('sup') and w['x0'] < x0 - u(3)]
+                inside = [w for w in words if not w.get('sup') and w not in before and (
+                    w['x0'] <= x1 + u(3) or w['x0'] <= x1 + step * 2 and re.fullmatch(r'[.…]+', w['t']))]
+                tail = ''
+                keep = []
+                for w in inside:
+                    rest = re.sub(r"^[.…\s]+", '', w['t'])
+                    if rest == w['t'] and w['x0'] < x1 - u(3) and not re.search(r'\w', rest):
+                        rest = re.sub(r'[.…\s]', '', rest)
+                    if rest and not re.search(r'\w', rest):
+                        tail += rest            # a closing quotation mark after the points
+                    elif rest:
+                        w['t'], w['x0'] = rest, max(w['x0'], x1 + 1)
+                        keep.append(w)
+                full_stop = False
+                if before:
+                    last = max(before, key=lambda w: w['x0'])
+                    closing = re.search(r"([.…\s]{2,}|(?<=[\w\[(])\.)([’”'\"]*)$", last['t'])
+                    ink = [g[2] for g in l.get('g', []) if g[2] <= x0 and g[3] - g[1] > u(7)]
+                    own = count == 3 and any(g[2] < x0 - 1 and g[0] > x0 - step * 1.6 and g[3] - g[1] <= u(8) and g[2] - g[0] <= u(8) and abs(g[3] - l['base']) <= u(9)
+                              for g in l.get('g', []))
+                    full_stop = count == 4 or (bool(ink) and x0 - max(ink) < step * .45 and count > 3)
+                    own = own and bool(re.search(r"[\w.]$", last['t']))
+                    if closing:
+                        last['t'] = last['t'][:closing.start()] + ('.' if full_stop or own else '')
+                        tail += closing[2]
+                    elif (full_stop or own) and not last['t'].endswith('.'):
+                        last['t'] += '.'
+                    last['x1'] = min(last['x1'], x0 - 1)
+                points = ' '.join('.' * (count - full_stop)) + tail
+                if before and re.search(r'(?:^|\s)[\[(]$', last['t']):        # the bracket belongs to the points
+                    last['t'], last['x1'] = last['t'] + points, x1
+                    words[:] = [w for w in words if w not in inside or w in keep]
+                    stats['points of omission set as printed'] += 1
+                    continue
+                at = words.index(max(before, key=lambda w: w['x0'])) + 1 if before else 0
+                while at < len(words) and words[at].get('sup') and words[at]['x0'] < x0:
+                    at += 1
+                rest_of_line = [w for w in words[at:] if w not in inside or w in keep]
+                words[at:] = [dict(t=points, x0=x0, x1=x1, y0=l['y0'], y1=l['y1'], conf=100, italic=False)] + rest_of_line
+                stats['points of omission set as printed'] += 1
+
+
+def settle_quotes(pages: dict) -> None:
+    """In a book that prints curly quotation marks, a straight one is an engine's."""
+    text = ' '.join(w['t'] for pg in pages.values() for l in pg['lines'] for w in l.get('final') or [])
+    if len(re.findall('[‘’]', text)) >= 10 * max(1, text.count("'")):
+        for pg in pages.values():
+            for l in pg['lines']:
+                for w in l.get('final') or []:
+                    w['t'] = re.sub(r"(?i)^['\"“*](?=twas\b|tis\b|em\b|til\b|twould\b|twere\b|\d0s)", '’', w['t'])
+                    w['t'] = re.sub(r'^[il]I$', '‘I', w['t'])
+                    w['t'] = re.sub(r"'", '’', re.sub(r"(^|(?<=[(\[—–“]))'(?=\w)", '‘', w['t']))
+    if len(re.findall('[“”]', text)) >= 3 * max(1, text.count('"')):
+        for pg in pages.values():
+            for l in pg['lines']:
+                for w in l.get('final') or []:
+                    w['t'] = w['t'].replace('"', '”') if not re.match(r'^[(\[‘]?"\w', w['t']) else re.sub('"', '”', re.sub('"', '“', w['t'], count=1))
+
+
+def settle_marks(pages: dict, stats: collections.Counter) -> list[tuple[str, str, str]]:
+    """How many quotation marks stand before and after a word is counted on the page: engines
+    read ‘ as “, lose the one before a note marker, or make one out of it. Returns the changes."""
+    changes = []
+
+    def shapes(line: dict, xh: float, base: float, x0: float, x1: float) -> list[tuple[float, float, str]]:
+        """Small marks between two columns: 'q' raised (2 when a double mark is in one piece), 'p' on the line."""
+        found = []
+        for g in line['g']:
+            wide, high = (g[2] - g[0]) / xh, (g[3] - g[1]) / xh
+            if g[0] < x0 or g[2] > x1 or not .1 <= high <= .78 or wide > .95 or wide < .08:
+                continue
+            if g[3] <= base - xh * .6 and g[1] <= base - xh * 1.2 and high >= .33 and wide >= .28:
+                # the arm of a broken E has the other pieces of its letter under it
+                if not any(o[0] < g[2] and o[2] > g[0] and g[3] <= o[1] and base - xh * .9 < o[3] < base - xh * .15 for o in line['g']):
+                    found.append((g[0], g[2], 'qq' if wide >= .62 else 'q'))
+            elif -xh * .15 <= g[3] - base <= xh * .6 and wide <= .5:
+                found.append((g[0], g[2], 'p'))
+        return sorted(found)
+
+    text = ' '.join(w['t'] for pg in pages.values() for l in pg['lines'] for w in l.get('final') or [])
+    curly = len(re.findall('[‘’“”]', text))
+    if curly < 20 or curly < 10 * len(re.findall('[\'"]', text)):       # guillemets, or typewriter quotes
+        return changes
+    # „Heimat“, ‚so‘ and ”så” close or open with other signs: the engines' reading stays
+    openers = len(re.findall(r'(?:^|[\s(\[—–])[‘“](?=\w)', text))
+    if len(re.findall('[„‚]\\w', text)) >= 3 or openers * 8 < len(re.findall('[‘’“”]', re.sub(r'(?<=\w)’(?=\w)', '', text))):
+        return changes
+    outer_single = text.count('‘') >= text.count('“')
+    marks_open = {1: '‘', 2: '“', 3: '‘“' if outer_single else '“‘'}
+    marks_close = {1: '’', 2: '”', 3: '”’' if outer_single else '’”'}
+    size = lambda s: sum(2 if c in '“”"' else 1 for c in s if c in '‘’“”\'"')
+
+    for stem, pg in pages.items():
+        for l in pg['lines']:
+            words = l.get('final') or []
+            xh = l.get('xh') or u(15)
+            for i, w in enumerate(words):
+                if w.get('sup') or w.get('flag_id') or not w['t'] or i == 0 and l.get('initial'):
+                    continue
+                tall = [g for g in l['g'] if g[3] - g[1] >= xh * .8 and g[0] >= w['x0'] - xh * .15 and g[2] <= w['x1'] + xh * .25]
+                feet = collections.Counter(g[3] for g in tall)
+                base = max(feet, key=lambda b: sum(n for f, n in feet.items() if abs(f - b) <= 2)) if feet else l['base']
+                before = max((o['x1'] for o in words[:i]), default=w['x0'] - xh)
+                after = min((o['x0'] for o in words[i + 1:]), default=w['x1'] + xh * .8)
+                marker = i + 1 < len(words) and bool(words[i + 1].get('sup'))
+                old = w['t']
+                # before the word
+                opening = re.match(r"^[‘“’\"']*(?=[^\W_])", w['t'])
+                if tall and opening is not None:
+                    first = min(g[0] for g in tall)
+                    seen = shapes(l, xh, base, max(before, w['x0'] - xh * .5), first + xh * .12)
+                    run, edge = 0, first
+                    for x0, x1, kind in reversed(seen):
+                        if kind == 'p' or edge - x1 > xh * .5:
+                            break
+                        run, edge = run + len(kind), x0
+                    if run in (1, 2, 3) and run != size(opening[0]):
+                        w['t'] = marks_open[run] + w['t'][opening.end():]
+                # after it
+                tail = re.search(r"[.,’”‘“\"'*]*$", w['t'])
+                if '*' not in tail[0] and (len(words) == i + 1 or after - w['x1'] < xh * 3):
+                    last = max((g[2] for g in tall), default=w['x0'] - 2)
+                    seen, edge = [], last
+                    for x0, x1, kind in shapes(l, xh, base, last - xh * .45, after - (1 if marker else 0)):
+                        if kind == 'p' and x0 < last - xh * .3:
+                            continue
+                        if x0 - edge > xh * (1.6 if not tall else .6):
+                            break
+                        seen.append((x0, x1, kind))
+                        edge = x1
+                    order = [k for _, _, k in seen]
+                    quotes = sum(len(k) for k in order if k != 'p')
+                    lead = next((n for n, k in enumerate(order) if k != 'p'), 0)        # points printed before the quote
+                    wanted = marks_close.get(quotes, '')
+                    dots = len(re.findall(r'\.', w['t'])) if re.fullmatch(r"[\s.’”'\"]+", w['t']) else 0
+                    end = re.search(r"[^\w\s]*$", w['t'])[0]                            # with ; : ! ? as well
+                    has = size(end)
+                    points = [c for c in tail[0] if c in '.,']
+                    if dots >= 2:       # ". . . .’" and ". . .’."
+                        if wanted and not has:
+                            w['t'] = re.sub(r"[’”'\"]+", '', w['t'])
+                            if order[lead + 1:] == ['p'] and lead >= 3:
+                                if lead == dots == 3 and i and words[i - 1]['t'].endswith('.'):
+                                    words[i - 1]['t'] = words[i - 1]['t'][:-1]          # its full stop is the one after the quote
+                                w['t'] = ' '.join('.' * lead) + wanted + '.'
+                            else:
+                                w['t'] += wanted
+                        elif i and lead == 3 and order.count('p') == 4 and re.fullmatch(r"\. \. \.[’”]+\.", w['t']) and re.search(r'\w\.$', words[i - 1]['t']):
+                            words[i - 1]['t'] = words[i - 1]['t'][:-1]      # four points in all: three, the quote, the full stop
+                    elif not tall or re.search(r'[;:]', end) or not has and re.search(r"\w[’']\w{1,2}$", w['t'].rstrip('.,')):
+                        pass
+                    elif wanted and quotes == has and not points and marker and order.count('p') == 1 and len(order) == 2:
+                        w['t'] = w['t'][:tail.start()] + ('.' + wanted if lead else wanted + '.')
+                    elif wanted and (quotes != has or len(points) == 1 and order.count('p') == 1):
+                        lead = min(lead, len(points))
+                        w['t'] = w['t'][:tail.start()] + ''.join(points[:lead]) + wanted + ''.join(points[lead:])
+                    elif not quotes and has and marker and not re.search(r'[!?]$', w['t'][:tail.start()]):
+                        w['t'] = w['t'][:tail.start()] + ''.join(points)
+                if w['t'] != old:
+                    changes.append((stem, old, w['t']))
+                    stats['quotation marks counted on the page'] += 1
+    return changes
+
+
+def clear_initials(pages: dict) -> None:
+    """The lower half of a large initial, read as a word of the line beside it, is not one."""
+    for pg in pages.values():
+        for l in pg['lines']:
+            box = l.get('initial')
+            if not box:
+                continue
+            l['final'][0]['slant'] = None       # half a letter says nothing about italics
+            for o in pg['lines']:
+                if o is not l and o.get('final') and o['y0'] < box[3] and o['y1'] > box[1] and o['base'] > l['base'] + u(8):
+                    o['final'] = [w for w in o['final'] if not (w['x1'] <= box[2] + u(8) and w['x0'] >= box[0] - u(8))]
+
+
+def valid_word(speller: Speller, text: str) -> bool:
+    word = core(text).replace('’', "'")
+    speller.check([word])
+    return speller.ok(word)
+
+
+def settle_specks(pages: dict, stats: collections.Counter, speller: Speller, lang: str) -> list[tuple[str, str, str]]:
+    """Marks no typesetter sets: a comma and a full stop together, a comma that starts a word,
+    "Sd" for 5d in old English money. Returns the changes."""
+    changes = []
+    for stem, pg in pages.items():
+        for at, l in enumerate(pg['lines']):
+            words = l.get('final') or []
+            near = [w for o in pg['lines'][max(at - 1, 0):at + 2] for w in o.get('final') or []]
+            for i, w in enumerate(words):
+                if w.get('sup'):
+                    continue
+                money = lang == 'en' and any(re.search(r'(?i)£|\d[sd]\b|\b(?:guineas?|pounds?|shillings?|pence|sixpence)\b', o['t']) for o in near)
+                t = re.sub(r',\.(?=\d)', ', ', w['t']).replace(',.', ',') if ',.' in w['t'] else w['t']
+                t = re.sub(r'^S(?=[sd]\b)', '5', t) if money else t
+                glued = re.match(r'^(\W*[^\W\d_]+’s)([^\W\d_]{3,}\W*)$', t)            # "Smith’strial"
+                if glued and valid_word(re.sub(r'\W', '', glued[2]), speller):
+                    t = f'{glued[1]} {glued[2]}'
+                if i and re.match(r',(?=\w)', t) and re.search(r'\w$', words[i - 1]['t']):
+                    words[i - 1]['t'] += ','
+                    t = t[1:]
+                if t != w['t']:
+                    stats['specks read as punctuation, removed'] += 1
+                    changes.append((stem, w['t'], t))
+                    w['t'] = t
+    return changes
+
+
+def split_columns(pages: dict, stats: collections.Counter) -> None:
+    """In a two-column page (an index) an engine sometimes reads one line straight across the
+    gutter. The gutter is where, near the middle, hardly any word stands."""
+    for pg in pages.values():
+        lines = [l for l in pg['lines'] if l.get('final')]
+        if len(lines) < 16:
+            continue
+        x0, x1 = min(l['final'][0]['x0'] for l in lines), max(l['final'][-1]['x1'] for l in lines)
+        best = None
+        for x in range(int(x0 + (x1 - x0) * .35), int(x0 + (x1 - x0) * .65), 4):
+            crossing = sum(any(w['x0'] < x < w['x1'] for w in l['final']) for l in lines)
+            left = sum(l['final'][-1]['x1'] <= x for l in lines)
+            right = sum(l['final'][0]['x0'] >= x for l in lines)
+            if crossing <= 2 and left >= 8 and right >= 8 and (best is None or crossing <= best[0]):   # beside the second column, whose edge is straight
+                best = (crossing, x)
+        if not best:
+            continue
+        starts = [l['final'][0]['x0'] for l in lines if l['final'][0]['x0'] >= best[1]]
+        column = min((x for x in starts if sum(abs(x - y) <= u(6) for y in starts) >= 4), default=None)
+        for l in lines:
+            left = [w for w in l['final'] if w['x1'] <= best[1]]
+            right = [w for w in l['final'] if w['x0'] >= best[1]]
+            if left and right and len(left) + len(right) == len(l['final']) and (
+                    right[0]['x0'] - left[-1]['x1'] >= u(12) or column is not None and abs(right[0]['x0'] - column) <= u(6)):
+                other = dict(l, final=right, x0=right[0]['x0'], initial=None)
+                # an engine that ran on stretched its boxes over the gap: give them their own width back
+                wide = st.median((w['x1'] - w['x0']) / len(w['t']) for w in left)
+                stretched = False
+                for before, w in zip([None] + left, left):
+                    width = wide * len(w['t'])
+                    if stretched:
+                        w['x0'] = min(w['x0'], before['x1'] + wide)
+                        w['x1'] = min(w['x1'], w['x0'] + width)
+                    elif w['x1'] - w['x0'] > width * 1.2 and w['t'][:1].isdigit():
+                        w['x1'], stretched = w['x0'] + width, True
+                l['final'], l['x1'] = left, left[-1]['x1']
+                pg['lines'].append(other)
+                stats['lines read across two columns, divided'] += 1
+
+
+def lost_initials(manifest: list[dict], pages: dict, stats: collections.Counter, decisions: dict, speller: Speller) -> list[dict]:
+    """A chapter's large first letter in an ornamental face is often read by neither engine, and
+    what is left can be a word ("he" for The), so the first word beside one always goes on the sheets."""
+    items = []
+    for m in manifest:
+        for l in pages[m['stem']]['lines']:
+            words = l.get('final') or []
+            if not l.get('initial') or not words or not re.match(r"^[‘“'\"«]?[^\W\d_]", words[0]['t']) or words[0].get('flag_id'):
+                continue
+            w = words[0]
+            fid = f"initial-{m['stem']}-{w['x0']}-{w['y0']}"
+            if fid in decisions:
+                w['t'] = decisions[fid]
+            elif core(w['t'])[:1].islower() or HAS_DIGIT.search(w['t']) or not valid_word(speller, w['t']):
+                items.append(dict(id=fid, stem=m['stem'], box=[max(0, int(w['x0'] - u(70))), w['y0'], w['x1'], w['y1']], t=w['t'], v='(initial?)', a=''))
+            w['flag_id'] = fid
+    return items
 
 
 def tidy_tokens(pages: dict) -> None:
@@ -1318,7 +2321,8 @@ def unvouched_words(manifest: list[dict], pages: dict, stats: collections.Counte
                 counts.update(re.findall(r"[^\W\d_]+", text))
                 where.append((m, w, text))
     words = [c for c in counts if len(c) >= 3]
-    speller.check(words)
+    contraction = lambda text: core(text).replace('’', "'")       # didn’t: "didn" alone is no word
+    speller.check(words + [contraction(text) for _, _, text in where if '’' in core(text)])
     rejected = {c for c in words if not speller.ok(c)}
     english = set() if lang == 'en' else rejected - speller.rejected_by('en_GB', rejected) if speller.exe else set()
     by_length = collections.defaultdict(list)
@@ -1330,7 +2334,17 @@ def unvouched_words(manifest: list[dict], pages: dict, stats: collections.Counte
         return any(one_edit_apart(word, c) for size in (len(word) - 1, len(word), len(word) + 1) for c in by_length.get(size, []))
 
     items = []
+    for m, w, text in where:       # fractions and superior letters come out as signs: £1¾, 30th
+        if re.search(r'(\d|[£$])[%°\"”*]|[^\w\s]%|[~§¢©®™\\{}<>|_^=]|\*\*|\$\w*\*', text) and not w.get('flag_id'):
+            fid = f"sign-{m['stem']}-{w['x0']}-{w['y0']}"
+            if fid in decisions:
+                w['t'] = decisions[fid]
+            else:
+                items.append(dict(id=fid, stem=m['stem'], box=[w['x0'], w['y0'], w['x1'], w['y1']], t=w['t'], v='(sign?)', a=''))
+            w['flag_id'] = fid
     for m, w, text in where:
+        if w.get('flag_id') or ('’' in core(text) and speller.exe and speller.ok(contraction(text))):
+            continue          # already on the sheets, or a word with its apostrophe
         for part in re.findall(r"[^\W\d_]+", text):
             if part not in rejected or part in english or counts[part] > 2 or (part[0].isupper() and not near_common(part)):
                 continue
@@ -1344,6 +2358,41 @@ def unvouched_words(manifest: list[dict], pages: dict, stats: collections.Counte
             else:
                 items.append(dict(id=fid, stem=m['stem'], box=[w['x0'], w['y0'], w['x1'], w['y1']], t=w['t'], v='(unvouched)', a=text if text != w['t'] else ''))
             break
+    return items
+
+
+def old_layer_dissents(manifest: list[dict], pages: dict, stats: collections.Counter, decisions: dict, old: dict) -> list[dict]:
+    """A misreading that both engines share can be a good word ("sate" for safe) or a modern one
+    (clothes for "cloathes"): the PDF's own text, when it is any good, is a third witness."""
+    alike = different = 0
+    found = []
+    for m in manifest:
+        for l in pages[m['stem']]['lines']:
+            for w in l.get('final') or []:
+                letters = re.sub(r'[\W\d_]', '', w['t'])
+                if w.get('sup') or len(letters) < 3 or re.search(r'\d', w['t']):
+                    continue
+                there = [re.sub(r'\W', '', x) for x in old_words(old, m, (w['x0'], w['y0'], w['x1'], w['y1'])).split()]
+                if not any(there):
+                    continue
+                a = max(there, key=lambda x: difflib.SequenceMatcher(None, x.casefold(), letters.casefold()).ratio())
+                if letters.casefold() in a.casefold() or letters.casefold() in ''.join(there).casefold():
+                    alike += 1
+                    continue
+                different += 1
+                if a.isalpha() and len(a) >= 3 and difflib.SequenceMatcher(None, a.casefold(), letters.casefold()).ratio() >= .6 \
+                        and abs(len(a) - len(letters)) <= 2 and not w.get('flag_id'):
+                    found.append((m, w, a))
+    if alike < 500 or different > alike * .12:       # a poor text layer proves nothing
+        return []
+    items = []
+    for m, w, a in found:
+        fid = f"old-{m['stem']}-{w['x0']}-{w['y0']}"
+        if fid in decisions:
+            stats['words settled against the old text'] += w['t'] != decisions[fid]
+            w['t'] = decisions[fid]
+        else:
+            items.append(dict(id=fid, stem=m['stem'], box=[w['x0'], w['y0'], w['x1'], w['y1']], t=w['t'], v='(old text differs)', a=a))
     return items
 
 
@@ -1401,6 +2450,8 @@ def build_sheets(work: Path, items: list[dict], unit: float, per_sheet: int = 48
 
 def merge_answers(work: Path, answers: Path, accept_rest: bool) -> None:
     """Sheet numbers (or item ids) to text; "" deletes. --accept-rest keeps the first reading of the rest."""
+    if not (work / 'items.json').exists():
+        return      # the first run: there is nothing to answer yet
     items = json.loads((work / 'items.json').read_text())
     path = work / 'decisions.json'
     decisions = json.loads(path.read_text()) if path.exists() else {}
@@ -1451,27 +2502,32 @@ def assign_sizes(pages: dict) -> dict:
     body_pitch = pitches.most_common(1)[0][0] if pitches else u(41)
     for pg in pages.values():
         ls = ordered(pg)
-        for i, l in enumerate(ls):
-            ds = []
-            for o in (ls[i - 1] if i else None, ls[i + 1] if i + 1 < len(ls) else None):
-                if o is not None and o['x0'] < l['x1'] and l['x0'] < o['x1'] and u(20) <= abs(o['base'] - l['base']) <= u(60):
-                    ds.append(abs(o['base'] - l['base']))
-            pitch = min(ds) if ds else None
+        # Leading and letters wander by a few pixels from line to line (a curved page), so
+        # smaller type is judged over all the lines that follow one another without a gap.
+        groups: list[list[dict]] = []
+        for l in ls:
             letters = re.sub(r'[\W\d_]', '', ' '.join(w['t'] for w in l['final']))
             if letters and letters.upper() == letters and len(letters) >= 3 and l.get('cap'):
                 ratio = l['cap'] / bcap
                 l['size_px'] = body_px * (round(ratio * 8) / 8 if ratio > 1.12 else 1)
-            elif pitch is not None:
-                l['size_px'] = body_px if pitch >= body_pitch - u(3) else quote_px
-            elif l.get('xh') and l['xh'] <= bxh - u(3):
-                l['size_px'] = quote_px
+                groups.append([])
+                continue
+            last = groups[-1][-1] if groups and groups[-1] else None
+            if last is not None and l['base'] - last['base'] <= body_pitch + u(6) and last['x0'] < l['x1'] and l['x0'] < last['x1']:
+                groups[-1].append(l)
             else:
-                l['size_px'] = body_px
-        # one odd line inside a run of the other class is noise
-        for i in range(1, len(ls) - 1):
-            a, b, c = ls[i - 1]['size_px'], ls[i]['size_px'], ls[i + 1]['size_px']
-            if a == c != b and a in (body_px, quote_px) and b in (body_px, quote_px):
-                ls[i]['size_px'] = a
+                groups.append([l])
+        heights = [l['xh'] for l in ls if l.get('xh') and len(l['final']) >= 4]
+        for group in groups:
+            steps = [b['base'] - a['base'] for a, b in zip(group, group[1:]) if b['base'] - a['base'] >= u(20)]
+            xhs = [l['xh'] for l in group if l.get('xh')]
+            small = bool(xhs) and st.median(xhs) <= bxh - u(3)
+            if steps:
+                tight = st.median(steps) < body_pitch - u(3)
+                # tight leading alone can be an epigraph in the size of the text
+                small = small or (tight and bool(xhs) and st.median(xhs) <= max(heights or [bxh]) - u(1.5) and st.median(xhs) < bxh)
+            for l in group:
+                l['size_px'] = quote_px if small else body_px
         for l in pg['lines']:
             if l.get('final') and l.get('note'):
                 l['size_px'] = note_px
@@ -1497,13 +2553,20 @@ def page_offsets(manifest: list[dict], pages: dict) -> tuple[dict, int, int]:
                     break
         lefts[m['stem']] = left if left is not None else (xs[len(xs) // 5] if xs else None)
         tops[m['stem']] = min((l['y0'] for l in ls if l['y0'] < pg['h'] * .12), default=None)
-    known = [v for v in lefts.values() if v is not None]
-    target_x = max(known) if known else 0
+    # a title page or a poem starts far from the margin: it is placed as the other pages of its
+    # side are, and cannot move them all
+    sides = {m['stem']: m['side'] for m in manifest}
+    usual = {side: st.median([v for stem, v in lefts.items() if v is not None and sides[stem] == side] or [0]) for side in set(sides.values())}
+    for m in manifest:
+        left = lefts[m['stem']]
+        if left is None or abs(left - usual[m['side']]) > pages[m['stem']]['w'] * .12:
+            lefts[m['stem']] = usual[m['side']]
+    target_x = max(lefts.values(), default=0)
     known_tops = [v for v in tops.values() if v is not None]
     target_y = st.median(known_tops) if known_tops else 0
     offsets = {}
     for stem in lefts:
-        dx = target_x - lefts[stem] if lefts[stem] is not None else 0
+        dx = target_x - lefts[stem]
         dy = target_y - tops[stem] if tops[stem] is not None and abs(target_y - tops[stem]) < u(60) else 0
         offsets[stem] = (dx, dy)
     width = int(max(pages[m['stem']]['w'] + offsets[m['stem']][0] for m in manifest) + u(20))
@@ -1552,14 +2615,26 @@ def write_pdf(work: Path, manifest: list[dict], pages: dict, out: Path, offsets:
             size_px = l.get('size_px') or sizes['body_xh'] / .45
             fs = size_px * scale
             base_y = canvas_h - (l['base'] + dy)
-            for wd in l['final']:
+            for n, wd in enumerate(l['final']):
                 t = wd['t']
                 if not t:
                     continue
+                cap = re.match(r"([‘“'\"«]?[^\W\d_])", t) if n == 0 and l.get('initial') else None
+                if cap and cap[1][-1].isupper():
+                    # an initial two or three lines tall: pdf_to_html.py reads it as a drop cap
+                    x0, _, x1, y1 = l['initial']
+                    big = fs * 2.7
+                    ops.append(b'BT /FR %.2f Tf %.1f Tz 1 0 0 1 %.2f %.2f Tm 3 Tr (' % (
+                        big, max(10, (x1 - x0) * scale / (len(cap[1]) * .5 * big) * 100), (x0 + dx) * scale, (canvas_h - (y1 + dy)) * scale) + pdf_text(cap[1]) + b') Tj ET')
+                    wd = dict(wd, t=t[len(cap[1]):], x0=max(wd['x0'], x1 + 2),
+                              x1=max([wd['x1'], x1 + u(8)] + [min(o['x0'] for o in l['final'][1:])] if len(l['final']) > 1 else [wd['x1'], x1 + u(8)]))
+                    t = wd['t']
+                    if not t:
+                        continue
                 if wd.get('sup'):
                     fs2 = fs * .62
                     tz = max(40, min(300, (wd['x1'] - wd['x0'] + 1) * scale / (len(t) * .5 * fs2) * 100))
-                    ops.append(b'BT /FR %.2f Tf %.1f Tz 1 0 0 1 %.2f %.2f Tm 3 Tr (' % (fs2, tz, (wd['x0'] + dx) * scale, (canvas_h - (wd['sup_bottom'] + dy)) * scale)
+                    ops.append(b'BT /FR %.2f Tf %.1f Tz 1 0 0 1 %.2f %.2f Tm 3 Tr (' % (fs2, tz, (wd['x0'] + dx) * scale, (canvas_h - (min(wd['sup_bottom'], l['base'] - size_px * .28) + dy)) * scale)
                                + pdf_text(t) + b') Tj ET')
                     continue
                 # keep a clear gap to the next word, or the reader glues them
@@ -1614,7 +2689,8 @@ def write_pdf(work: Path, manifest: list[dict], pages: dict, out: Path, offsets:
         f.write(b'trailer\n<< /Size %d /Root %d 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(objects) + 1, root, xref))
 
 
-def suggest_config(work: Path, manifest: list[dict], pages: dict, offsets: dict, sizes: dict, lang: str) -> None:
+def suggest_config(work: Path, manifest: list[dict], pages: dict, offsets: dict, sizes: dict, lang: str,
+                   endnote_pages: set[int]) -> None:
     """Settings pdf_to_html.py needs for this PDF. Written to config.json once: edit that file."""
     to_units = 72 / (199 * U) * 1.5      # pdf_to_html.py reads the PDF at zoom 1.5
     heads, bodies = [], []
@@ -1634,10 +2710,27 @@ def suggest_config(work: Path, manifest: list[dict], pages: dict, offsets: dict,
             bodies.append(rest[0]['y0'] + dy)
     config = dict(lang=lang, footer_band=99999, chapter_title_caps=True, keep_hyphen_words=[], replacements=[],
                   heading_patterns={r'^(CAP[IÍ]TULO|CHAPTER|CHAPITRE|LIBRO|BOOK|PARTE|PART)\s+[IVXLC\d]+$': 1})
+    if endnote_pages:       # as pages of the rebuilt PDF
+        config['endnote_pages'] = [i for i, m in enumerate(manifest, 1) if m['pdf'] in endnote_pages]
+        # a config.json made before --endnotes was given, or with other pages, needs them too
+        path, before = work / 'config.json', work / 'config.suggested.json'
+        if path.exists():
+            mine = json.loads(path.read_text())
+            suggested = json.loads(before.read_text()).get('endnote_pages') if before.exists() else None
+            if mine.get('endnote_pages') != config['endnote_pages']:
+                if not mine.get('endnote_pages') or mine['endnote_pages'] == suggested:
+                    mine['endnote_pages'] = config['endnote_pages']
+                    path.write_text(json.dumps(mine, ensure_ascii=False, indent=1))
+                    print(f'  endnote_pages in {path} set to {config["endnote_pages"]}')
+                else:
+                    print(f'  CHECK: {path} says endnote_pages {mine["endnote_pages"]}, edited by hand; this run would say {config["endnote_pages"]}')
     if numerals:
         config['heading_patterns'][r'^[IVX]{1,6}$'] = 2
-    if len(heads) >= len(manifest) * .2:
-        config['header_band'] = round((sorted(heads)[len(heads) * 9 // 10] + sorted(bodies)[len(bodies) // 10]) / 2 * to_units)
+    # running heads stand at one height; a chapter's label, lower down, is not one of them
+    usual = st.median(heads) if heads else 0
+    same = [(h, b) for h, b in zip(heads, bodies) if abs(h - usual) <= u(15)]
+    if len(same) >= len(manifest) * .2:
+        config['header_band'] = round((max(h for h, _ in same) + min(b for _, b in same)) / 2 * to_units)
     suggested = json.dumps(config, ensure_ascii=False, indent=1)
     (work / 'config.suggested.json').write_text(suggested)
     if not (work / 'config.json').exists():
@@ -1676,13 +2769,22 @@ def write_audit(work: Path, manifest: list[dict], text_pdf: Path, count: int, se
 
 # --------------------------------------------------------------------------
 
+def page_set(text: str) -> set[int]:
+    pages: set[int] = set()
+    for piece in filter(None, text.split(',')):
+        a, _, b = piece.partition('-')
+        pages.update(range(int(a), int(b or a) + 1))
+    return pages
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--pdf', required=True, type=Path)
     ap.add_argument('--work', required=True, type=Path, help='folder for everything this script makes; keep it between runs')
     ap.add_argument('--out', type=Path, help='searchable PDF with the page images (default: WORK/book.searchable.pdf)')
     ap.add_argument('--lang', default='es', help='book language: ' + ', '.join(LANGUAGES))
-    ap.add_argument('--skip', default='', help='PDF pages to leave out, comma-separated (the cover)')
+    ap.add_argument('--skip', default='', help='PDF pages to leave out, comma-separated with ranges (the cover, blank pages)')
+    ap.add_argument('--endnotes', default='', help='PDF pages of the notes printed at the end of the book, e.g. 190-201')
     ap.add_argument('--only', default='', help='work on these PDF pages only, comma-separated with ranges (a trial)')
     ap.add_argument('--tesseract-lang', help='Tesseract language, when not the default for --lang (spa+eng)')
     ap.add_argument('--vision-lang', help='Vision language, when not the default for --lang')
@@ -1704,47 +2806,60 @@ def main() -> None:
     work.mkdir(parents=True, exist_ok=True)
     if args.answers or args.accept_rest:
         merge_answers(work, args.answers, args.accept_rest)
-    keep: set[int] = set()
-    for piece in filter(None, args.only.split(',')):
-        a, _, b = piece.partition('-')
-        keep.update(range(int(a), int(b or a) + 1))
+    keep, endnote_pages = page_set(args.only), page_set(args.endnotes)
     manifest, unit = stage_split(args.pdf, work, keep)
     set_unit(unit)
-    skip = {int(x) for x in args.skip.split(',') if x}
+    skip = page_set(args.skip)
     manifest = [m for m in manifest if m['pdf'] not in skip and (not keep or m['pdf'] in keep)]
     has_vision, vision_missed = stage_read(work, manifest, lang_t, lang_v, not args.no_vision)
     turned = sorted({(m['pdf'], m['rotated']) for m in manifest if m.get('rotated')})
     old = stage_old_layer(args.pdf, work)
     speller = Speller(work, lang_s, not args.no_spell)
-    book, stats, flagged = stage_vote(work, manifest, old, speller)
+    book, stats, flagged = stage_vote(work, manifest, old, speller, args.lang)
     path = work / 'decisions.json'
     decisions = json.loads(path.read_text()) if path.exists() else {}
     apply_word_decisions(book, decisions, stats)
-    measured = pool_map(measure_page, [(str(work), m, book[m['stem']]) for m in manifest], unit)
+    measured = measure_pages(work, manifest, book, unit)
     pages = {m['stem']: pg for m, pg in zip(manifest, measured)}
+    clear_initials(pages)
+    settle_italics(pages)
     figures = keep_figures(work, manifest, pages, decisions)
     keep_author_rules(pages, manifest, stats)
-    problems = attach_markers(pages, manifest, stats, work, args.lang)
-    items = [f for f in flagged if f['id'] not in decisions]
+    problems = attach_markers(pages, manifest, stats, work, args.lang, endnote_pages)
+    marker_items = []
+    if endnote_pages:
+        more, marker_items = attach_endnote_markers(pages, manifest, stats, work, args.lang, endnote_pages, decisions, quotes_with_marks(pages))
+        problems += more
+    items = [f for f in flagged if f['id'] not in decisions] + marker_items
+    changed = {'dashes': settle_dashes(pages, stats)}
+    settle_dash_spaces(pages, stats)
+    settle_ellipses(pages, stats, args.lang)
+    settle_quotes(pages)
+    changed['quotation marks'] = settle_marks(pages, stats)
+    changed['specks'] = settle_specks(pages, stats, speller, args.lang)
+    items += lost_initials(manifest, pages, stats, decisions, speller)
     items += section_numerals(manifest, pages, stats, decisions)
     items += volume_numerals(manifest, pages, stats, decisions)
     items += unvouched_words(manifest, pages, stats, decisions, speller, args.lang)
+    items += old_layer_dissents(manifest, pages, stats, decisions, old)
     items += recover_ink(manifest, pages, stats, decisions)
     (work / 'items.json').write_text(json.dumps(items, ensure_ascii=False, indent=0))
     sheets = build_sheets(work, items, unit) if args.sheets else []
     tidy_tokens(pages)
+    split_columns(pages, stats)
     sizes = assign_sizes(pages)
     offsets, canvas_w, canvas_h = page_offsets(manifest, pages)
     out = args.out or work / 'book.searchable.pdf'
     text_pdf = work / 'text_layer.pdf'
     write_pdf(work, manifest, pages, text_pdf, offsets, (canvas_w, canvas_h), sizes, with_page_images=False)
     write_pdf(work, manifest, pages, out, offsets, (canvas_w, canvas_h), sizes, with_page_images=True)
-    suggest_config(work, manifest, pages, offsets, sizes, args.lang)
+    suggest_config(work, manifest, pages, offsets, sizes, args.lang, endnote_pages)
     capitals = write_page_map(work, manifest, pages)
     (work / 'report.json').write_text(json.dumps(dict(
         pages=len(manifest), unit=unit, vision=has_vision, vision_missed=vision_missed, turned=turned,
         spell=bool(speller.exe), sizes=sizes, stats=dict(stats), review_items=len(items),
-        problems=problems, figures=figures, lines_in_capitals=capitals), ensure_ascii=False, indent=1, default=str))
+        problems=problems, figures=figures, lines_in_capitals=capitals,
+        read_as_and_printed_as={what: [f'{stem}: {old} > {new}' for stem, old, new in found] for what, found in changed.items()}), ensure_ascii=False, indent=1, default=str))
     if args.audit:
         write_audit(work, manifest, text_pdf, args.audit, args.seed)
     # the summary is the gate: see section 1b of SKILL.md
@@ -1759,9 +2874,14 @@ def main() -> None:
         print(f'  pages turned upright: {len(turned)}: ' + ', '.join(f'{p} ({r} degrees)' for p, r in turned[:40]))
     print(f"  words: {stats['agreed']} agreed, {disagreed} disagreed")
     print(f"  pages where markers = notes: {stats['pages with notes: markers = notes']} of {total}")
+    if endnote_pages:
+        print(f"  endnotes with a marker in the text: {stats['endnotes with a marker']} of {stats['endnotes']}")
+    elif stats['raised shapes ignored on pages without notes'] > len(manifest) * .3:
+        print('  many raised shapes on pages without notes: if the notes are printed at the end of the book, '
+              'run again with --endnotes FIRST-LAST (their PDF pages)')
     for key in ('markers placed', 'note numbers corrected from the sequence', 'note numbers restored', 'raised shapes rejected after reading them',
-                'raised shapes ignored on pages without notes', 'punctuation recovered beside a marker', 'repeated-author rules kept',
-                'lines recovered from ink no engine read'):
+                'raised shapes ignored on pages without notes', 'raised shapes that fit no endnote', 'markers read from the sequence of the endnotes', 'punctuation recovered beside a marker', 'repeated-author rules kept',
+                'markers placed by hand', 'points of omission set as printed', 'ranges given the dash of the others', 'dashes given their second space', 'dashes joined to their word', 'lines recovered from ink no engine read', *sorted(k for k in stats if k.startswith('dashes read as'))):
         if stats[key]:
             print(f'  {key}: {stats[key]}')
     print(f'  figures kept: {len(figures)}')

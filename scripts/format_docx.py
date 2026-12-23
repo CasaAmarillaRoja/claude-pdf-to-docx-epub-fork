@@ -117,6 +117,9 @@ CUSTOM_STYLES = {
     'Chapter Label': {'ind': {'firstLine': '0'}, 'spacing': {'before': '0', 'after': '120'}, 'keepNext': True},
     'Epigraph': {'ind': {'left': '1440', 'firstLine': '0'}, 'spacing': {'before': '0', 'after': '120'}, 'italic': True},
     'Epigraph Source': {'ind': {'left': '1440', 'firstLine': '0'}, 'jc': 'right', 'spacing': {'before': '0', 'after': '360'}},
+    # verse keeps its own lines; its source, or a letter's signature, stands at the right under it
+    'Verse': {'ind': {'left': '720', 'firstLine': '0'}, 'jc': 'left', 'spacing': {'before': '120', 'after': '120'}},
+    'Quote Source': {'ind': {'left': '1440', 'firstLine': '0'}, 'jc': 'right', 'spacing': {'before': '0', 'after': '240'}},
     'Bibliography': {'ind': {'left': '720', 'hanging': '720'}, 'spacing': {'before': '0', 'after': '60'}},
     'Hanging Entry': {'ind': {'left': '540', 'hanging': '540'}, 'spacing': {'before': '0', 'after': '60'}},
     'Hanging Subentry': {'ind': {'left': '1080', 'hanging': '540'}, 'spacing': {'before': '0', 'after': '60'}},
@@ -484,6 +487,29 @@ def promote_first_paragraphs(body: ET.Element) -> None:
             previous = style
 
 
+def seat_bookmarks(body: ET.Element) -> int:
+    """Pandoc puts the bookmark of a figure or table between two paragraphs. Word follows a link to it, but
+    Pandoc loses it when the DOCX is read again, so the EPUB made from it has dead links: the
+    bookmark is moved into the paragraph it stands before."""
+    moved = 0
+    for start in [b for b in body if b.tag == w('bookmarkStart')]:
+        blocks = list(body)
+        after = next((b for b in blocks[blocks.index(start) + 1:] if b.tag not in (w('bookmarkStart'), w('bookmarkEnd'))), None)
+        end = next((b for b in body.iter(w('bookmarkEnd')) if b.get(w('id')) == start.get(w('id'))), None)
+        if after is not None and after.tag == w('tbl'):
+            after = after.find(f'.//{w("p")}')      # the first cell
+        if after is None or after.tag != w('p') or end is None or end not in blocks:
+            continue
+        at = 1 if len(after) and after[0].tag == w('pPr') else 0
+        body.remove(start)
+        body.remove(end)
+        start.tail = end.tail = None
+        after.insert(at, start)
+        after.insert(at + 1, end)
+        moved += 1
+    return moved
+
+
 def format_settings(data: bytes, restart: bool, special_ids: list[str]) -> bytes:
     """Write the document-wide footnote numbering rule in schema order."""
     root = load_part(data)
@@ -509,6 +535,7 @@ def format_document(data: bytes, labels, restart_mode: str):
     body = root.find(w('body'))
     restart, marks, refs = note_plan(root, labels, restart_mode)
     promote_first_paragraphs(body)
+    seat_bookmarks(body)
     sections = insert_chapter_sections(body, restart)
     mark_references(refs, marks, root)
     return dump_part(data, root), marks, restart, sections, len(refs)

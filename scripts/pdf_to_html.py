@@ -38,6 +38,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+import endnotes
+
 LIGATURES = {'ﬀ': 'ff', 'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬃ': 'ffi', 'ﬄ': 'ffl',
              'ﬅ': 'st', 'ﬆ': 'st'}
 INVISIBLE = dict.fromkeys(map(ord, '​‌‍⁠﻿'), None)
@@ -56,6 +58,12 @@ BIBLIOGRAPHY = re.compile(r'^\W*(?:[\dIVXLC]+[.\s]+)?(?:select(?:ed)?\s+|general
 DIVISION = re.compile(r'^\s*(libro|book|parte?|part|cap[ií]tulo|chapter|chapitre|kapitel|capitolo|'
                       r'ep[ií]tome|ep[ií]logo|epilogue|pr[oó]logo|prologue|introducci[oó]n|introduction|'
                       r'conclusi[oó]n|conclusion|ap[eé]ndice|appendix)\b[\s\dIVXLCivxlc.:–-]*$', re.I)
+# A heading that is only a number, in words or figures: its title stands below it.
+LABEL_ONLY = re.compile(r'^\s*(?:(?:libro|book|parte?|part|cap[ií]tulo|chapter|chapitre|kapitel|capitolo|ap[eé]ndice|appendix|annexe?)\s+)?'
+                        r'(?:\d{1,3}|[IVXLC]{1,7}|[A-H](?=\s*$)|(?:the\s+)?(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen'
+                        r'|fifteen|sixteen|seventeen|eighteen|nineteen|(?:twenty|thirty|forty|fifty)(?:-\w+)?|first|second|third|fourth|fifth'
+                        r'|sixth|seventh|eighth|ninth|tenth)|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince'
+                        r'|diecis[eé]is|diecisiete|dieciocho|diecinueve|veinte|primero|segundo|tercero)\s*[.:]?\s*$', re.I)
 MARGINAL = re.compile(r'^\s*(\d{1,4}[a-z]?|[IVXLC]{1,6})(\s?/\s?(\d{1,4}[a-z]?|[IVXLC]{1,6}))?\s*$')
 LETTERSPACED = re.compile(r'^\s*(?:[A-ZÀ-ÖØ-Þ] ){2,}[A-ZÀ-ÖØ-Þ]\s*$')
 SENTENCE_START = re.compile(r'[.;:!?»”’)\]]\s+(?=[«“‘(¿¡]?[A-ZÀ-ÖØ-Þ])')
@@ -66,6 +74,9 @@ NAME_LINE = re.compile(r"^(?:[A-ZÀ-Ý][\w'’.-]*|[A-Z]\.|and|&|y|e|de|del|da|d
                        r"(?:,?\s+(?:[A-ZÀ-Ý][\w'’.-]*|[A-Z]\.|and|&|y|e|de|del|da|di|du|van|von|der|den|la|le|of|Jr\.?|Sr\.?)){1,7}$")
 INDEX = re.compile(r'^\s*(índice|indice|index)\s+(onomástico|analítico|temático|conceptual|de nombres|general\b(?! de))|^\s*index\b|^\s*(register|indice dei nomi)\b', re.I)
 
+SUPERIORS = '⁰¹²³⁴⁵⁶⁷⁸⁹'
+FROM_SUPERIOR = str.maketrans(SUPERIORS, '0123456789')
+
 FIGURE_WORD = {'es': 'Figura', 'en': 'Figure', 'fr': 'Figure', 'de': 'Abbildung', 'it': 'Figura',
                'pt': 'Figura', 'la': 'Figura', 'ca': 'Figura', 'nl': 'Afbeelding'}
 
@@ -74,6 +85,9 @@ DEFAULT_CONFIG = {
     'title': None,
     'skip_pages': [],            # PDF page numbers to ignore completely
     'toc_pages': None,           # printed contents pages (auto-detected when null)
+    'endnote_pages': [],         # PDF pages of the notes printed at the end of the book, "Notes" page included
+    'page_anchors': True,        # mark where each printed page begins and link the index to it
+    'page_labels': {},           # {"PDF page": "printed number"} where the folios do not tell
     'front_matter_until': None,  # last PDF page of front matter (default: before first h1)
     'drop_fonts': [],            # font family substrings whose text is never content
     'font_maps': {},             # {"FAMILY": {"garbled char": "real char", ...}}
@@ -115,6 +129,7 @@ class Run:
     dropcap: bool = False
     marginal: bool = False   # section number printed in the outer margin
     rtl: bool = False        # Hebrew, Arabic: wrapped in dir="rtl"
+    exponent: bool = False   # m², x²: raised, but never a note marker
 
     @property
     def right(self) -> float:
@@ -183,6 +198,7 @@ class Block:
     label: str = ''               # chapter label for headings
     image: str = ''
     caption: list[Line] = field(default_factory=list)
+    title_open: bool = False      # a heading whose title may run on to the next line
     outline: int | None = None    # bookmark entry a heading was anchored to
     heuristic_level: int = 0      # level found from the type, before bookmarks
 
@@ -195,6 +211,7 @@ class Note:
     chapter: int = 0
     used: bool = False
     note_id: str = ''
+    orphans: list = field(default_factory=list)   # endnotes next to this one that have no marker
 
 
 class Report:
@@ -354,11 +371,16 @@ def load_layout(xml_path: Path, config: dict, report: Report):
                         part_text = ''.join(mapping.get(c, c) for c in part) if mapping else part
                         part_text = clean_text(part_text)
                         part_text = re.sub(r'¬\s*$', '\u00ad', part_text)   # a scan's line-end hyphen
-                        run = Run(part_text, node.get('font'), size, family, italic, bold,
-                                  left + width * offset / total, top, width * len(part) / total, height)
-                        run.smallcaps = font_smallcaps or marked
-                        offset += len(part)
-                        info['runs'].append(run)
+                        # raised figures (¹²³) are note markers that keep the size of the text
+                        bits = [b for b in re.split(f'([{SUPERIORS}]+)', part_text) if b] or [part_text]
+                        for bit in bits:
+                            share = len(part) * len(bit) / max(len(part_text), 1)
+                            raised = bit[:1] in SUPERIORS and bool(bit)
+                            run = Run(bit.translate(FROM_SUPERIOR) if raised else bit, node.get('font'), size, family, italic, bold,
+                                      left + width * offset / total, top, width * share / total, height, sup=raised)
+                            run.smallcaps = font_smallcaps or marked
+                            offset += share
+                            info['runs'].append(run)
         info['runs'] = drop_overprints(info['runs'], report, number)
         for run in info['runs']:
             # letter-spaced capitals ("P I N I C H E") are one word
@@ -539,7 +561,7 @@ def anchor_outline(outline: list[dict], all_lines, config: dict, report: Report)
         for page in (entry['page'], entry['page'] + 1, entry['page'] - 1):
             if page in skip or page not in all_lines:
                 continue
-            content = [l for l in all_lines[page] if l.kind not in ('margin', 'note') and l.text.strip()
+            content = [l for l in all_lines[page] if l.kind not in ('margin', 'note', 'endnote') and l.text.strip()
                        and l.outline is None]
             found = match_title(entry['title'], content)
             if found:
@@ -645,6 +667,7 @@ def page_lines(page_no: int, runs: list[Run], width: float) -> list[Line]:
     """
     words = [r for r in runs if r.text.strip()]
     gutter = None
+    head = min(words, key=lambda r: r.top, default=None)     # a running head stands over the gutter
     for x in range(int(width * 0.35), int(width * 0.65), 2):
         crossing = [r for r in words if r.left < x < r.right]
         if len(crossing) > 2:
@@ -658,7 +681,7 @@ def page_lines(page_no: int, runs: list[Run], width: float) -> list[Line]:
                 and sum(len(r.text.strip()) for r in left) >= 60 \
                 and statistics.mean(len(r.text.strip()) for r in right) >= 3 \
                 and statistics.mean(len(r.text.strip()) for r in left) >= 3:
-            score = (len(crossing), abs(x - width / 2))
+            score = (sum(r is not head for r in crossing), abs(x - width / 2))
             if gutter is None or score < gutter[0]:
                 gutter = (score, x)
     if gutter is None:
@@ -803,6 +826,8 @@ def analyse(pages: dict[int, dict], config: dict, report: Report) -> dict:
     for info in pages.values():
         for run in info['runs']:
             sizes[run.size] += len(run.text.strip())
+    if not sizes and not config['body_size']:
+        sys.exit('No text in this PDF: its pages are images. Run scan_to_pdf.py first (SKILL.md, section 1b).')
     body_size = config['body_size'] or sizes.most_common(1)[0][0]
     for info in pages.values():
         for run in info['runs']:
@@ -839,9 +864,23 @@ def analyse(pages: dict[int, dict], config: dict, report: Report) -> dict:
     indents = [round(l.left) - margin.get(l.page % 2, 0) for l in body_lines]
     indent = mode([i for i in indents if pitch * 0.4 < i < pitch * 4], pitch)
 
+    # A running head in the size of the text would pass for its first line. It repeats from page
+    # to page but for its folio, with more than a line's space under it.
+    heads = collections.Counter()
+    first_two = {}
+    for number, lines in all_lines.items():
+        spoken = [l for l in sorted(lines, key=lambda l: l.top) if l.text.strip()]
+        if len(spoken) >= 2 and spoken[1].top - spoken[0].top > pitch * 1.15:
+            first_two[number] = spoken[0]
+            heads[re.sub(r'[\W\d_]+', '', spoken[0].text).casefold()] += 1
+    running = {number: line for number, line in first_two.items()
+               if heads[re.sub(r'[\W\d_]+', '', line.text).casefold()] >= 3}
+    if len(running) < len(all_lines) * 0.3:
+        running = {}
+
     firsts, lasts = [], []
-    for lines in all_lines.values():
-        body = [l for l in lines if l.size == body_size]
+    for number, lines in all_lines.items():
+        body = [l for l in lines if l.size == body_size and l is not running.get(number)]
         if body:
             firsts.append(round(body[0].top))
     text_top = config['header_band'] or (mode(firsts, 0) - pitch * 0.25)
@@ -1013,6 +1052,13 @@ def derive_font_maps(pairs_path: Path) -> dict:
 # --------------------------------------------------------------------------
 # Classification
 
+def is_measure(run: Run) -> bool:
+    """Text a small 2 or 3 is an exponent of: 250 m, 30 km, m/s, E = mc, x (a letter alone in
+    italics). Not "1920s", "in 1895 in" or "Henry V": those carry notes."""
+    return bool(re.search(r'(?:^|[\s\d(/])(?:[kcdmhµ]?m|mc)$|\bm/s$|\d\s?(?:ft|yd)$', run.text)
+                or run.italic and re.fullmatch(r'\W*[a-z]', run.text))
+
+
 def classify(all_lines: dict[int, list[Line]], pages: dict, geometry: dict, config: dict, report: Report) -> None:
     body_size, note_size = geometry['body_size'], geometry['note_size']
     ratio = config['superscript_ratio']
@@ -1038,6 +1084,10 @@ def classify(all_lines: dict[int, list[Line]], pages: dict, geometry: dict, conf
             for run in line.runs:
                 if run.size <= dominant * ratio and run.bottom <= base - height * 0.18 and run.text.strip():
                     run.sup = True
+            for before, run in zip(line.runs, line.runs[1:]):
+                if run.sup and re.fullmatch(r'[23]', run.text.strip()) and is_measure(before):
+                    run.exponent = True
+                    report.add('exponents', f'p{number}:{before.text.split()[-1]}{run.text.strip()}')
             if (line.bottom < geometry['text_top'] or line.top > geometry['text_bottom']) \
                     and not (band_text[band_key(line)] == 1 and line.size >= body_size * 1.15
                              and re.search(r'[^\W\d_]{3,}', line.text)):
@@ -1137,8 +1187,140 @@ def strip_note_label(line: Line, label: str) -> None:
         if run.sup and run.text.strip() == label:
             run.text = ''
         else:
-            run.text = re.sub(rf'^\s*{re.escape(label)}(?:[.)]\s*|\s+)', '', run.text, count=1)
+            run.text = re.sub(rf'^\s*(?:\[{re.escape(label)}\]\s*|{re.escape(label)}(?:[.)]\s*|\s+|$))', '', run.text, count=1)
         return
+
+
+NOTES_HEADING = re.compile(r'^\W*(?:end\s?notes?|notes?|notas(?: finales)?|anmerkungen|note|references|referencias|références)(?:\s+(?:to|on)\b.{0,40})?\W*$', re.I)
+
+
+def plain(text: str) -> str:
+    """Letters only, without case: "2  Fields" and "FIELDS" are one name."""
+    return re.sub(r'[\W\d_]+', '', text).casefold()
+
+
+def collect_endnotes(all_lines, geometry, config: dict, report: Report) -> list[Note]:
+    """Notes printed at the end of the book, in groups that restart at 1 in every chapter.
+    They leave the "Notes" pages and go to their markers, as footnotes do; the headings that
+    only named their chapters go with those pages."""
+    lines: list[Line] = []
+    texts: list[tuple[str, float]] = []
+    for number in sorted(set(config['endnote_pages']) & set(all_lines)):
+        zone = [l for l in all_lines[number] if l.kind != 'margin' and l.text.strip()]
+        left = min((l.left for l in zone if len(l.text.strip()) > 40), default=0)
+        for line in zone:
+            line.kind = 'endnote'
+            lines.append(line)
+            texts.append((line.text, line.left - left))
+    notes: list[Note] = []
+    groups = endnotes.parse(texts, geometry['indent'])
+    pages = set(config['endnote_pages'])
+    known = {plain(l.text) for number, ls in all_lines.items() if number not in pages for l in ls if 0 < len(l.text) < 90}
+    unnamed: list[int] = []
+
+    def heading(i: int) -> bool:
+        """The word "Notes" as a heading, not as the last word of a paragraph."""
+        first = i == 0 or lines[i].page != lines[i - 1].page
+        return bool(NOTES_HEADING.match(texts[i][0])) and (first or not re.search(r'[.,;:]\s*$', texts[i][0]) and bool(re.search(r'[.?!)\]»”’"]\s*$', texts[i - 1][0])))
+    for group, found in enumerate(groups):
+        # the name of a chapter can go with its notes: the chapter has it as its heading
+        named = [i for i in found['title'] if heading(i) or endnotes.LABEL.match(texts[i][0]) and len(texts[i][0]) < 90
+                 or (words := plain(texts[i][0])) and any(words in k or len(k) > 3 and k in words and len(k) * 2 > len(words) for k in known)]
+        unnamed += [i for i in found['title'] if i not in named]
+        title = ' '.join(texts[i][0].strip() for i in named)
+        report.add('endnote_groups', {'title': title, 'notes': len(found['notes']), 'page': lines[found['notes'][0][1][0]].page})
+        for number, at in found['notes']:
+            strip_note_label(lines[at[0]], str(number))
+            note = Note(str(number), lines[at[0]].page, [[lines[i] for i in at]])
+            note.chapter = group
+            notes.append(note)
+    # what is neither a note nor the name of a chapter (an introduction, a list of
+    # abbreviations) stays where it is printed, under the heading of the section
+    kept = [i for i in endnotes.leftover(groups, len(texts)) + unnamed if not heading(i)]
+    if kept:
+        for i in kept + [i for i in range(len(texts)) if heading(i) and i < min(kept)]:
+            lines[i].kind = 'body'
+        report.set('endnote_text_kept', [{'page': lines[i].page, 'text': texts[i][0].strip()[:100]} for i in sorted(kept)])
+    if not notes:
+        report.add('note_problems', {'page': min(config['endnote_pages']), 'problem': 'no numbered notes found on endnote_pages; their text is kept as it stands'})
+    return notes
+
+
+def endnote_sections(blocks: list[Block], notes: list[Note], titles: list[str]) -> list[int] | None:
+    """For each group of endnotes, the block its chapter begins at; None when the names do not
+    lead to one heading each, in order."""
+    def words(text: str) -> list[str]:
+        found = re.findall(r'\w+', text.casefold())
+        found = [w for w in found if w not in ('chapter', 'capítulo', 'capitulo', 'chapitre', 'kapitel', 'capitolo', 'notes', 'notas', 'to')]
+        return found[1:] if len(found) > 1 and found[0].isdigit() else found
+
+    heads = [(at, words(block.label + ' ' + ' '.join(l.text for l in block.lines))) for at, block in enumerate(blocks) if block.kind == 'heading']
+    starts: list[int] = []
+    for title in titles:
+        want = words(title)
+        found = next((at for at, have in heads if at > (starts[-1] if starts else -1) and want and (have[:len(want)] == want or have == want[:len(have)] and len(have) > 1)), None)
+        if found is None:
+            return None
+        starts.append(found)
+    return starts
+
+
+def link_endnotes(blocks: list[Block], notes: list[Note], footnotes: list[Note], report: Report) -> list[Note]:
+    """Match the markers of the whole book to the endnotes, in order; attach_refs() links them.
+    Returns the notes that no marker leads to and that have no linked note near them."""
+    own = {(n.page, n.label) for n in footnotes}        # a book can have footnotes as well
+    refs = [(at, line, run) for at, block in enumerate(blocks) for line in block.lines + block.caption for run in line.runs
+            if run.sup and not run.exponent and re.fullmatch(r'\s*\d{1,3}\s*', run.text) and (line.page, run.text.strip()) not in own]
+    read = [run.text.strip() for _, _, run in refs]
+    numbers = [int(n.label) for n in notes]
+    exact = lambda found: sum(at is not None and r == str(numbers[at]) for r, at in zip(read, found))
+    matched = endnotes.align(read, numbers)
+    starts = endnote_sections(blocks, notes, [g['title'] for g in report.data.get('endnote_groups', [])])
+    if starts:      # the chapters are known: a marker can only belong to the notes of its own
+        by_chapter: list[int | None] = [None] * len(refs)
+        for group, begin in enumerate(starts):
+            end = starts[group + 1] if group + 1 < len(starts) else len(blocks)
+            mine = [i for i, (at, _, _) in enumerate(refs) if begin <= at < end]
+            theirs = [k for k, n in enumerate(notes) if n.chapter == group]
+            for i, k in zip(mine, endnotes.align([read[i] for i in mine], [numbers[k] for k in theirs])):
+                by_chapter[i] = theirs[k] if k is not None else None
+        if exact(by_chapter) >= exact(matched):
+            matched = by_chapter
+    for (_, line, run), at in zip(refs, matched):
+        if at is None:
+            report.add('note_problems', {'page': line.page, 'problem': f'reference {run.text.strip()} fits no endnote', 'text': line.text.strip()[:80]})
+            continue
+        run.endnote = notes[at]
+        if run.text.strip() != notes[at].label:
+            report.add('note_problems', {'page': line.page, 'problem': f'reference {run.text.strip()} linked to endnote {notes[at].label} by its place in the sequence',
+                                         'text': line.text.strip()[:80]})
+    linked = {at for at in matched if at is not None}
+    stray: list[Note] = []
+    for at, note in enumerate(notes):
+        if at in linked:
+            continue
+        same = [k for k in linked if notes[k].chapter == note.chapter]
+        host = max((k for k in same if k < at), default=min(same, default=None))
+        report.add('note_problems', {'page': note.page, 'problem': f'endnote {note.label} has no reference in the text; kept as a visible paragraph'
+                                     + ('' if host is not None else ' at the end of the book'),
+                                     'text': ' '.join(l.text.strip() for p in note.lines for l in p)[:80]})
+        if host is not None:
+            notes[host].orphans.append(note)
+        else:
+            stray.append(note)
+    return stray
+
+
+def split_shared_line(line: Line, gap: float) -> list[Line]:
+    """Two short notes printed on one line ("13. See p. 4.      14. See p. 9.") as two lines."""
+    label = note_start(line)
+    if not label or not label.isdigit():
+        return [line]
+    for k in range(1, len(line.runs)):
+        rest = Line(line.page, line.runs[k:], line.kind)
+        if line.runs[k].left - line.runs[k - 1].right > gap and note_start(rest) == str(int(label) + 1):
+            return [Line(line.page, line.runs[:k], line.kind)] + split_shared_line(rest, gap)
+    return [line]
 
 
 def collect_notes(all_lines, geometry, report: Report) -> list[Note]:
@@ -1148,11 +1330,16 @@ def collect_notes(all_lines, geometry, report: Report) -> list[Note]:
     open_note: Note | None = None
     resume: list[int] = []   # where an interrupted series goes on (main notes after a table's own notes)
     for number in sorted(all_lines):
-        zone = [l for l in all_lines[number] if l.kind == 'note']
+        zone, shared = [], set()
+        for l in all_lines[number]:
+            if l.kind == 'note':
+                parts = split_shared_line(l, geometry['indent'])
+                zone += parts
+                shared.update(id(part) for part in parts[1:])
         for index, line in enumerate(zone):
             label = note_start(line)
             plausible = label is not None and (start_left is None or abs(line.left - start_left) <= geometry['indent'] * 0.6
-                                              or line.runs[0].sup)
+                                              or line.runs[0].sup or id(line) in shared)
             if label and label.isdigit() and open_note and open_note.label.isdigit():
                 number_ = int(label)
                 # the next number (or one a little further: a marker misread), a new
@@ -1296,6 +1483,41 @@ def upper_roman(text: str, before: str) -> str:
     return re.sub(r'\b[ivxlcdm]+\b', fix, text)
 
 
+def is_list_heading(content: list[Line], index: int, geometry: dict, pitch: float, indent: float) -> bool:
+    """*Primary Sources* over part of a bibliography: a short line, all in italics or bold, with
+    space above it and entries under it. (An entry never leaves space above itself alone.)"""
+    line = content[index]
+    runs = [r for r in line.runs if r.text.strip()]
+    if not runs or not (all(r.italic for r in runs) or all(r.bold for r in runs)) or index + 1 >= len(content):
+        return False
+    before = content[index - 1] if index else None
+    if before is not None and before.page == line.page and line.top - before.bottom <= pitch * 0.9:
+        return False
+    after = content[index + 1]
+    return (len(line.text.strip()) <= 60 and not re.search(r'[.,;:]\s*$', line.text) and not re.search(r'\d', line.text)
+            and line.right < left_edge(geometry, line.page) + (right_edge(geometry, line.page) - left_edge(geometry, line.page)) * 0.6
+            and after.page == line.page and after.top - line.bottom > pitch * 0.3)
+
+
+def prose_before_list(content: list[Line], index: int, geometry: dict, indent: float, pitch: float) -> set[int]:
+    """A bibliography may open with paragraphs about the sources. Their lines are full and stand
+    at the margin; in a list the full lines are followed by indented ones. Returns the lines."""
+    found: list[int] = []
+    for k in range(index, len(content)):
+        line = content[k]
+        if found and (line.size != content[index].size and abs(line.size - content[index].size) > 1
+                      or line.page == content[found[-1]].page and line.top - content[found[-1]].bottom > pitch * 0.9):
+            break
+        found.append(k)
+    lines = [content[k] for k in found]
+    flush = lambda l: abs(l.left - left_edge(geometry, l.page)) < indent * 0.4
+    full = lambda l: l.right > right_edge(geometry, l.page) - indent
+    pairs = [(a, b) for a, b in zip(lines, lines[1:]) if full(a)]
+    if len(pairs) >= 2 and sum(flush(b) for _, b in pairs) >= len(pairs) * 0.75:
+        return set(found)
+    return set()
+
+
 def runs_to_html(runs: list[Run], in_heading: bool = False) -> str:
     out: list[str] = []
     stack: list[str] = []   # open inline tags, innermost last: closed in reverse order
@@ -1309,6 +1531,9 @@ def runs_to_html(runs: list[Run], in_heading: bool = False) -> str:
         close_to(0)
 
     for index, run in enumerate(runs):
+        if getattr(run, 'anchor', None):
+            out.append(run.anchor)      # where a printed page begins; inside a word when the page divides it
+            continue
         text = html.escape(run.text, quote=False)
         if in_heading and run.smallcaps:
             text = upper_roman(text, ''.join(r.text for r in runs[:index]))
@@ -1354,6 +1579,10 @@ def runs_to_html(runs: list[Run], in_heading: bool = False) -> str:
     result = re.sub(r'</b>(\s*)<b>', r'\1', result)
     result = re.sub(r'</span>(\s*)<span class="smallcaps">', r'\1', result)
     result = re.sub(r'</span>(\s*)<span dir="rtl">', r'\1', result)
+    result = re.sub(r'\s+', ' ', result)
+    # the space beside an italic word is not italic
+    result = re.sub(r'<(i|b)>(\s+)', r'\2<\1>', result)
+    result = re.sub(r'(\s+)</(i|b)>', r'</\2>\1', result)
     result = re.sub(r'\s+', ' ', result)
     result = re.sub(r'\s+(<a [^>]*epub:type="noteref")', r'\1', result)
     return result.strip()
@@ -1409,7 +1638,109 @@ def place_marginal(line_runs: list[Run], marginal: list[Run], paragraph_start: b
     line_runs.extend(marginal)
 
 
-def assemble(lines: list[Line], vocab: Vocabulary, config: dict, report: Report) -> list[Run]:
+ROMAN_FOLIO = re.compile(r'(?=[ivxlc])(?:x[cl]|l?x{0,3})(?:i[xv]|v?i{0,3})', re.I)
+
+
+def folio_value(text: str) -> tuple[bool, int] | None:
+    """(is roman, value) of a printed page number."""
+    if text.isdigit():
+        return False, int(text)
+    if ROMAN_FOLIO.fullmatch(text):
+        values = [{'i': 1, 'v': 5, 'x': 10, 'l': 50, 'c': 100}[c] for c in text.lower()]
+        return True, sum(-v if any(o > v for o in values[i + 1:i + 2]) else v for i, v in enumerate(values))
+    return None
+
+
+def roman(n: int) -> str:
+    out = ''
+    for value, mark in ((90, 'xc'), (50, 'l'), (40, 'xl'), (10, 'x'), (9, 'ix'), (5, 'v'), (4, 'iv'), (1, 'i')):
+        while n >= value:
+            out, n = out + mark, n - value
+    return out
+
+
+def spaced_dashes(all_lines) -> str:
+    """The dashes this book sets off with a space on both sides – like this –, not –like this–."""
+    text = '\n'.join(line.text for lines in all_lines.values() for line in lines)
+    return ''.join(d for d in '–—' if len(re.findall(rf'\w {d} \w', text)) > len(re.findall(rf' {d}\w', text)))
+
+
+def printed_pages(all_lines, config: dict, report: Report) -> dict[int, str]:
+    """The number printed on each page, from its running head or foot. A page without one (a
+    chapter opening) is numbered only when the pages on both sides agree on it: unnumbered
+    plates shift the count."""
+    seen: dict[int, tuple[bool, int]] = {}
+    for number, lines in all_lines.items():
+        for line in lines:
+            if line.kind != 'margin':
+                continue
+            words = ' '.join(r.text for r in line.runs).split()     # "40" and "The Title" are two runs
+            for word in (words[:1] + words[-1:]):
+                value = folio_value(word.strip('[]().-–—'))
+                if value and number not in seen:
+                    seen[number] = value
+    # a folio counts when others share its distance from the page count: a misread one does not
+    offsets = collections.Counter((r, v - n) for n, (r, v) in seen.items())
+    # (two roman ones are enough: a preface is short, and stray letters rarely agree)
+    good = {n: rv for n, rv in seen.items() if offsets[(rv[0], rv[1] - n)] >= (2 if rv[0] else 3)}
+    labels = {}
+    known = sorted(good)
+    for number in all_lines:
+        if number in good:
+            is_roman, value = good[number]
+        else:
+            before = max((k for k in known if k < number), default=None)
+            after = min((k for k in known if k > number), default=None)
+            # the arabic count cannot reach back beyond its page 1
+            sides = {(good[k][0], good[k][1] - k) for k in (before, after) if k is not None and good[k][1] - k + number > 0}
+            # the first arabic page of a book opens a chapter: only the pages after it know
+            if after is not None and good[after][1] - after + number == 1:
+                sides = {(good[after][0], good[after][1] - after)}
+            if len(sides) != 1:
+                continue
+            is_roman, distance = sides.pop()
+            value = number + distance
+        if value > 0:
+            labels[number] = roman(value) if is_roman else str(value)
+    # one id for one page: where the count starts again (a second volume, a misread folio), the
+    # longer series keeps its numbers
+    given = {int(k): str(v) for k, v in config['page_labels'].items()}
+    labels.update(given)
+    series = collections.Counter((label.isdigit(), (folio_value(label) or (False, 0))[1] - n) for n, label in labels.items())
+    owner: dict[str, int] = {}
+    for n in sorted(labels, key=lambda n: (n not in given, -series[(labels[n].isdigit(), (folio_value(labels[n]) or (False, 0))[1] - n)], n)):
+        owner.setdefault(labels[n], n)
+    repeated = sorted(n for n, label in labels.items() if label and owner[label] != n)
+    if repeated:
+        report.set('page_numbers_repeated', {str(n): labels.pop(n) for n in repeated})
+    report.set('printed_pages', {'numbered': len(labels), 'without_number': [n for n in sorted(all_lines) if n not in labels]})
+    return {n: label for n, label in labels.items() if label}
+
+
+def link_index(text: str, config: dict, report: Report) -> str:
+    """Index entries lead to the place where the printed page begins."""
+    anchors = set(re.findall(r' id="page-([\divxlc]+)"', text))
+    missing = collections.Counter()
+
+    def link(m: re.Match) -> str:
+        if m[1] not in anchors:
+            missing[m[1]] += 1
+            return m[0]
+        return f'<a href="#page-{m[1]}">{m[0]}</a>'
+
+    def entry(m: re.Match) -> str:
+        pieces = re.split(r'(<[^>]+>)', m[2])
+        # numbers stand after a space, a comma or a dash; "9th Earl" and "(1746)" are not pages
+        pattern = r'(?<![\w(£$.])(\d{1,4}|[ivxl]{1,7})(?:[–-]\d{1,4}|[–-][ivxl]{1,7})?(?:n{1,2}\.?(?:\d{1,3})?|ff?)?(?![\w)])'
+        return m[1] + ''.join(x if x.startswith('<') else re.sub(pattern, link, x) for x in pieces) + m[3]
+    text = re.sub(r'(<div class="index(?:-sub)?"[^>]*><p>)(.*?)(</p></div>)', entry, text, flags=re.S)
+    if missing:
+        report.set('index_numbers_without_a_page', dict(missing.most_common(40)))
+    report.set('index_links', len(re.findall(r'<a href="#page-', text)))
+    return text
+
+
+def assemble(lines: list[Line], vocab: Vocabulary, config: dict, report: Report, anchors: bool = True) -> list[Run]:
     """Join lines into one run list with spaces and hyphenation handled."""
     runs: list[Run] = []
     for index, line in enumerate(lines):
@@ -1439,7 +1770,8 @@ def assemble(lines: list[Line], vocab: Vocabulary, config: dict, report: Report)
                 continue
             if b.left - a.right < max(1.5, a.size * 0.1):
                 continue
-            if re.match(r'[,.;:!?)\]’”»…]', b.text) or re.search(r'[(\[‘“«¿¡/–-]$', a.text):
+            # a dash with a space before it has one after it: "a rate – of 6s"
+            if re.match(r'[,.;:!?)\]’”»…](?! ?\.)', b.text) or re.search(r'[(\[‘“«¿¡/-]$|(?<!\s)(?<!^)–$', a.text):
                 continue
             left_word, right_word = re.search(r'(\w+)$', a.text), re.match(r'(\w+)', b.text)
             if left_word and right_word and vocab.reference and not a.sup:
@@ -1480,7 +1812,7 @@ def assemble(lines: list[Line], vocab: Vocabulary, config: dict, report: Report)
                         nxt.text = nxt.text.lstrip()
                     else:
                         previous.text = tail
-                elif tail.endswith(('—', '–', '/')) and re.search(r'(\s|^)[—–]$', tail):
+                elif tail.endswith(('—', '–', '/')) and re.search(r'(\s|^)[—–]$', tail) and tail[-1] not in config.get('_spaced_dashes', ''):
                     previous.text = tail
                     nxt.text = nxt.text.lstrip()
                 else:
@@ -1490,6 +1822,16 @@ def assemble(lines: list[Line], vocab: Vocabulary, config: dict, report: Report)
                         first.text = ' ' + first.text
         if marginal:
             place_marginal(line_runs, marginal, paragraph_start=not runs)
+        labels, done = config.get('_page_labels') or {}, config.setdefault('_pages_done', set())
+        if anchors and line_runs and line.page in labels and line.page not in done:
+            done.add(line.page)
+            mark = copy.copy(line_runs[0])
+            mark.text, mark.sup, mark.dropcap = '', False, False
+            label = html.escape(labels[line.page], quote=True)
+            # the pages of endnotes are spread over the chapters: a target, not a page in reading order
+            mark.anchor = f'<span id="page-{label}"></span>' if line.kind == 'endnote' else \
+                f'<span epub:type="pagebreak" role="doc-pagebreak" id="page-{label}" aria-label="{label}"></span>'
+            runs.append(mark)
         runs.extend(line_runs)
     return runs
 
@@ -1559,10 +1901,10 @@ def first_chapter_page(all_lines, geometry) -> int | None:
     body_chars = collections.Counter()
     for number, lines in all_lines.items():
         for line in lines:
-            if line.kind not in ('margin', 'note') and line.size == geometry['body_size']:
+            if line.kind not in ('margin', 'note', 'endnote') and line.size == geometry['body_size']:
                 body_chars[number] += len(line.text.strip())
     for number in sorted(all_lines):
-        big = any(l.kind not in ('margin', 'note') and (l.size >= geometry['body_size'] * 1.3
+        big = any(l.kind not in ('margin', 'note', 'endnote') and (l.size >= geometry['body_size'] * 1.3
                                                          or DIVISION.match(l.text)) for l in all_lines[number])
         if big and body_chars[number] + body_chars[number + 1] >= 1200:
             return number
@@ -1587,7 +1929,7 @@ def front_blocks(all_lines, numbers, geometry, images: dict | None = None) -> li
     for number in numbers:
         current = None
         previous = None
-        content = [l for l in all_lines[number] if l.kind not in ('margin', 'note') and l.text.strip()]
+        content = [l for l in all_lines[number] if l.kind not in ('margin', 'note', 'endnote') and l.text.strip()]
         figures = page_figures(number, (images or {}).get(number, []), content, geometry)
         captions = {id(l) for f in figures for l in f.caption}
         for line in content:
@@ -1622,7 +1964,7 @@ def display_ladder(all_lines, geometry, skip) -> dict[int, int]:
         if number in skip:
             continue
         for line in all_lines[number]:
-            if line.kind not in ('margin', 'note') and line.size >= body * 1.3 and 0 < len(line.text.strip()) < 120:
+            if line.kind not in ('margin', 'note', 'endnote') and line.size >= body * 1.3 and 0 < len(line.text.strip()) < 120:
                 sequence.append(line.size)
     counts, under = collections.Counter(sequence), collections.Counter()
     for index, size in enumerate(sequence):
@@ -1630,6 +1972,112 @@ def display_ladder(all_lines, geometry, skip) -> dict[int, int]:
         if previous is not None and previous >= size * 1.25:
             under[size] += 1
     return {size: 2 for size, n in counts.items() if size < body * 1.6 and under[size] > n * 0.6}
+
+
+def is_dialogue(lines: list[Line]) -> bool:
+    """One-line paragraphs of a novel: they open with a dash, and each ends its sentence. (The
+    last can be the first line of a longer paragraph.) Verse opens lines with a dash as well."""
+    spoken = sum(bool(re.match(r'^\s*[-–—]\s?[¿¡«“"‘]?\w', l.text)) for l in lines)
+    slanted = sum(all(r.italic for r in l.runs if r.text.strip()) for l in lines)
+    return spoken * 2 >= len(lines) > slanted * 2 and all(re.search(r'[.?!…:»”"]\s*$', l.text) for l in lines[:-1])
+
+
+def set_in_passages(content: list[Line], geometry: dict) -> dict[int, tuple[int, str]]:
+    """Quotations, verse and epigraphs in the size of the text show only by their place: set in
+    from the left margin, with a space above or below. First line -> (last line, kind)."
+    """
+    pitch, indent = geometry['pitch'], geometry['indent']
+    found: dict[int, tuple[int, str]] = {}
+
+    def set_in(line: Line) -> bool:
+        return line.left - left_edge(geometry, line.page) > indent * 0.5 and not line.beside_dropcap
+
+    def step(a: int, b: int) -> float:
+        return content[b].top - content[a].top
+
+    index = 0
+    while index < len(content):
+        line = content[index]
+        if not set_in(line) or (index and step(index - 1, index) <= pitch * 1.3 and content[index - 1].size <= geometry['body_size'] * 1.3):
+            index += 1
+            continue
+        end = index
+        while end + 1 < len(content) and set_in(content[end + 1]) and 0 < step(end, end + 1) <= pitch * 1.3:
+            end += 1
+        lines = content[index:end + 1]
+        start, index = index, end + 1
+        if end + 1 < len(content) and step(end, end + 1) <= pitch * 1.3:
+            continue            # the text goes on: the first line of a paragraph
+        lefts = [l.left - left_edge(geometry, l.page) for l in lines]
+        rights = [right_edge(geometry, l.page) - l.right for l in lines]
+        if len(lines) == 1 and lefts[0] < indent * 1.6:
+            continue            # a paragraph of one line
+        if any(l.column or l.outline is not None or l.size > geometry['body_size'] * 1.08 or LIST_START.match(l.text) for l in lines) \
+                or is_table(lines, geometry):
+            continue
+        if len(lines) == 1 and is_centered(lines[0], geometry):
+            continue
+        if len(lines) > 1 and max(lefts) - min(lefts) > indent and all(abs(a - b) < indent * 1.2 for a, b in zip(lefts, rights)):
+            continue            # centred lines: an inscription
+        kind = passage_kind(lines, lefts, rights, indent)
+        if kind == 'verse' and (is_dialogue(lines) or start + len(lines) == len(content) and (rights[-1] <= indent * 0.6 or re.search(r'[-\u00ad]\s*$', lines[-1].text))):
+            continue            # dialogue, or a paragraph that begins at the foot of the page
+        found[start] = (end, kind)
+    return found
+
+
+def passage_kind(lines: list[Line], lefts: list[float], rights: list[float], indent: float) -> str:
+    """Verse keeps its lines: they stop short of the right edge, and most begin with a capital."""
+    source = source_lines(lines, lefts, rights, indent)
+    count = len(lines) - source
+    if count < 2:
+        return 'quote'
+    capital = sum(bool(re.match(r"\W*[A-ZÀ-Þ]", l.text)) for l in lines[:count])
+    if capital < count * 0.7:
+        return 'quote'
+    # prose is set to an even right edge, but for its last line; verse ends where it ends
+    ends = rights[:count]
+    if count == 2:
+        return 'verse' if ends[0] > min(lefts) * 0.6 + indent * 1.5 or min(ends) > indent * 4 else 'quote'
+    even = sum(abs(r - min(ends)) <= indent * 0.4 for r in ends[:-1])
+    if even < (count - 1) * 0.6:
+        return 'verse'
+    return 'quote'
+
+
+def source_lines(lines: list[Line], lefts: list[float], rights: list[float], indent: float) -> int:
+    """How many of the last lines are the author and work, set to the right."""
+    if len(lines) < 2:
+        return 0
+    count = 0
+    while count < min(3, len(lines) - 1):
+        k = len(lines) - 1 - count
+        if lefts[k] < min(lefts) + indent * 1.5 or rights[k] > min(rights) + indent * 1.2:
+            break
+        count += 1
+    return count
+
+
+def passage_blocks(lines: list[Line], kind: str, opening: bool, geometry: dict) -> list[Block]:
+    """An epigraph when it opens a chapter; its source goes in a block of its own."""
+    indent, page = geometry['indent'], lines[0].page
+    lefts = [l.left - left_edge(geometry, l.page) for l in lines]
+    rights = [right_edge(geometry, l.page) - l.right for l in lines]
+    source = source_lines(lines, lefts, rights, indent)
+    body, tail = lines[:len(lines) - source], lines[len(lines) - source:]
+    blocks: list[Block] = []
+    if kind == 'verse':
+        blocks.append(Block('verse', body, page=page, css='epigraph verse' if opening else 'verse', style='Epigraph' if opening else 'Verse'))
+    else:
+        for line in body:
+            if blocks and line.left - left_edge(geometry, line.page) <= min(lefts) + indent * 0.5:
+                blocks[-1].lines.append(line)
+            else:
+                blocks.append(Block('p' if opening else 'quote', [line], page=page, css='epigraph' if opening else '', style='Epigraph' if opening else ''))
+    if tail:
+        blocks.append(Block('p', tail, page=page, css='epigraph-source' if opening else 'quote-source',
+                            style='Epigraph Source' if opening else 'Quote Source'))
+    return blocks
 
 
 def build_blocks(all_lines, geometry, config, report: Report, images: dict | None = None,
@@ -1648,6 +2096,7 @@ def build_blocks(all_lines, geometry, config, report: Report, images: dict | Non
     blocks: list[Block] = []
     current: Block | None = None
     previous_line: Line | None = None
+    after_passage = False
 
     def flush():
         nonlocal current
@@ -1697,14 +2146,19 @@ def build_blocks(all_lines, geometry, config, report: Report, images: dict | Non
     for number in pages:
         if number in skip:
             continue
-        content = [l for l in all_lines[number] if l.kind not in ('margin', 'note') and l.text.strip()]
+        content = [l for l in all_lines[number] if l.kind not in ('margin', 'note', 'endnote') and l.text.strip()]
         sections = section_headings(content, geometry)
         figures = page_figures(number, images.get(number, []), content, geometry)
         captions = {id(l) for f in figures for l in f.caption}
         column_margin = {}
         for l in content:
             column_margin[l.column] = min(column_margin.get(l.column, l.left), l.left)
+        passages = set_in_passages(content, geometry) if mode() == 'normal' else {}
+        passage_end = -1
+        prose: set[int] = set()
         for index, line in enumerate(content):
+            if index <= passage_end:
+                continue
             while figures and figures[0].top <= line.top:
                 flush()
                 blocks.append(figures.pop(0))
@@ -1737,7 +2191,40 @@ def build_blocks(all_lines, geometry, config, report: Report, images: dict | Non
                 current = Block('p', [line], page=number, css='index-letter', style='Index Letter')
                 previous_line = line
                 continue
-            level = heading_level(line) or sections.get(index, 0)
+            level = heading_level(line)
+            gap_after = content[index + 1].top - line.bottom if index + 1 < len(content) else None
+            if current is not None and current.kind == 'heading' and current.level == 1 and current.page == number \
+                    and gap_before is not None and len(line.text.strip()) <= 100 and line.size <= current.lines[0].size * 1.6 \
+                    and ((not current.label and len(current.lines) == 1 and LABEL_ONLY.match(current.lines[0].text)
+                          and gap_before < pitch * 6 and (is_centered(line, geometry) or line.size > body_size * 1.08
+                                                          or (gap_after is not None and gap_after > pitch * 0.9 and not line.text.rstrip().endswith('.'))))
+                         or (current.title_open and gap_before < pitch * 0.6 and is_centered(line, geometry))):
+                # the title printed under a chapter's number
+                if not current.title_open:
+                    current.label, current.lines = current.lines[0].text.strip(), []
+                    current.title_open = True
+                current.lines.append(line)
+                headings[-1] = (1, ' '.join(l.text for l in current.lines))
+                previous_line = line
+                continue
+            if not level and index in passages and mode() == 'normal' and line.size not in quote_sizes:
+                last, passage = passages[index]
+                opening = current is not None and (current.kind == 'heading' or current.css.startswith('epigraph'))
+                flush()
+                lines = content[index:last + 1]
+                for block in passage_blocks(lines, passage, opening, geometry):
+                    if blocks and index == 0 and blocks[-1].kind == block.kind and block.kind in ('quote', 'verse') and block.css == blocks[-1].css \
+                            and previous_line is not None and previous_line.page != number and previous_line is blocks[-1].lines[-1]:
+                        blocks[-1].lines += block.lines       # it runs on from the page before
+                    else:
+                        blocks.append(block)
+                report.add('set_in_passages', {'page': number, 'kind': ('epigraph, ' if opening else '') + passage, 'lines': len(lines), 'text': line.text.strip()[:60]})
+                after_passage, passage_end, previous_line = not opening, last, lines[-1]
+                continue
+            level = level or sections.get(index, 0)
+            if not level and mode() == 'bibliography' and current is not None and is_list_heading(content, index, geometry, pitch, indent):
+                level = min(1 + next(h[0] for h in headings if BIBLIOGRAPHY.search(h[1]) or HANGING.search(h[1])
+                                     or any(x.lower() in h[1].lower() for x in config['hanging_sections'])), 4)
             heuristic_level = level
             if level and outline_active and outline_level:
                 level = max(level, min(outline_level + 1, 4))   # beneath the bookmarked heading
@@ -1781,7 +2268,9 @@ def build_blocks(all_lines, geometry, config, report: Report, images: dict | Non
                 continue
 
             section = mode()
-            if section in ('bibliography', 'index'):  # whatever its type size
+            if section == 'bibliography' and (current is None or current.css != 'bibliography') and index not in prose:
+                prose.update(prose_before_list(content, index, geometry, indent, pitch))
+            if section in ('bibliography', 'index') and not (section == 'bibliography' and index in prose):  # whatever its type size
                 # hanging indents: a flush line starts an entry, a deeper one continues it
                 offset = line.left - (column_margin[line.column] if section == 'index' else margin)
                 in_entry = current is not None and current.css in ('bibliography', 'index', 'index-sub')
@@ -1790,6 +2279,9 @@ def build_blocks(all_lines, geometry, config, report: Report, images: dict | Non
                 if section == 'index' and in_entry and (
                         last_text.endswith('-')
                         or (last_text.endswith((',', '–')) and re.match(r'\s*\d', line.text))
+                        # "Newton, Hannah, see Stoney, / Hannah": a cross-reference runs over
+                        or (offset > indent * 0.3 and last_text.endswith(',')
+                            and re.search(r'\b(?:see|see also|v[ée]ase|voir|siehe|vedi|ver)\b[^\d]*$', ' '.join(l.text for l in current.lines), re.I))
                         # a wrapped description: the entry has not reached its page numbers
                         or (offset > indent * 0.3
                             and (re.search(r'[^\W\d_][;(]?$|[;(]$', last_text)
@@ -1863,9 +2355,10 @@ def build_blocks(all_lines, geometry, config, report: Report, images: dict | Non
                     and line.top - previous_line.bottom < pitch * 0.6:
                 current.lines.append(line)
             else:
-                after = current.kind if current is not None else None
+                after = current.kind if current is not None else 'quote' if after_passage else 'heading' if blocks and blocks[-1].css.startswith('epigraph') else None
                 flush()
                 current = Block(kind, [line], page=number)
+                after_passage = False
                 if kind == 'p' and after == 'quote':
                     if indented:
                         current.css, current.style = 'indent', 'Body Text'
@@ -1920,7 +2413,7 @@ def demote_display_headings(blocks: list[Block], all_lines, geometry, report: Re
     body_chars = collections.Counter()
     for number, lines in all_lines.items():
         for line in lines:
-            if line.kind not in ('margin', 'note') and line.size == geometry['body_size']:
+            if line.kind not in ('margin', 'note', 'endnote') and line.size == geometry['body_size']:
                 body_chars[number] += len(line.text.strip())
     first = first_chapter_page(all_lines, geometry) or 0
     key = fold(title)
@@ -2011,7 +2504,7 @@ def make_id(prefix: str, n: int) -> str:
     return f'{prefix}{n:02d}'
 
 
-def render(blocks, notes, all_lines, geometry, vocab, config, report: Report, media_dir: str | None, pages) -> str:
+def render(blocks, notes, all_lines, geometry, vocab, config, report: Report, media_dir: str | None, pages, stray: list[Note] = ()) -> str:
     lang = config['lang']
     out = [f'<!DOCTYPE html>\n<html lang="{lang}" xml:lang="{lang}">\n<head>\n<meta charset="utf-8" />\n'
            f'<title>{html.escape(config["title"] or "Book")}</title>\n</head>\n<body>']
@@ -2019,7 +2512,8 @@ def render(blocks, notes, all_lines, geometry, vocab, config, report: Report, me
     chapter_notes: list[Note] = []
     notes_by_page = collections.defaultdict(list)
     for note in notes:
-        notes_by_page[note.page].append(note)
+        if not any(l.kind == 'endnote' for l in note.lines[0]):
+            notes_by_page[note.page].append(note)
     pending_notes: list[Note] = []
     seen_pages: set[int] = set()
     front_until = geometry.get('front_until', 0)
@@ -2035,6 +2529,9 @@ def render(blocks, notes, all_lines, geometry, vocab, config, report: Report, me
                 runs = assemble(para, vocab, config, report)
                 paragraphs.append(f'<p>{rejoin_split_words(runs_to_html(runs), vocab.reference, report)}</p>')
             out.append(f'<aside epub:type="footnote" id="{note.note_id}">{"".join(paragraphs)}</aside>')
+            for orphan in note.orphans:
+                runs = assemble([l for p in orphan.lines for l in p], vocab, config, report)
+                out.append(f'<div class="orphan-note" data-custom-style="Front Matter"><p>[{html.escape(orphan.label)}] {runs_to_html(runs)}</p></div>')
         chapter_notes = []
         for note in [n for n in pending_notes if not n.used and n.page < before_page]:
             report.add('note_problems', {'page': note.page, 'problem': f'note {note.label} has no reference in the text; kept as a visible paragraph',
@@ -2054,10 +2551,16 @@ def render(blocks, notes, all_lines, geometry, vocab, config, report: Report, me
         for line in lines:
             queue_page(line.page)
             for run in line.runs:
-                if not run.sup or not MARKER.match(run.text):
+                if not run.sup or run.exponent or not MARKER.match(run.text):
                     continue
                 label = run.text.strip()
-                match = next((n for n in pending_notes if not n.used and n.label == label), None)
+                match = getattr(run, 'endnote', None)
+                if match is not None:
+                    label = match.label
+                elif geometry.get('endnotes') and label.isdigit() and not any(n.label == label and not n.used for n in pending_notes):
+                    continue        # already reported by link_endnotes()
+                else:
+                    match = next((n for n in pending_notes if not n.used and n.label == label), None)
                 if match is None:  # the note may start at the foot of the next page
                     queue_page(line.page + 1)
                     match = next((n for n in pending_notes if not n.used and n.label == label), None)
@@ -2151,7 +2654,7 @@ def render(blocks, notes, all_lines, geometry, vocab, config, report: Report, me
                 out.append(f'<p>{body}</p>')
             continue
         if block.kind == 'heading':
-            runs = assemble(block.lines, vocab, config, report)
+            runs = assemble(block.lines, vocab, config, report, anchors=False)    # the TOC copies headings
             title = runs_to_html(runs, in_heading=True)
             level = max(1, min(block.level, 4))
             ident = f' id="{chapter_id}"' if level == 1 else ''
@@ -2159,10 +2662,28 @@ def render(blocks, notes, all_lines, geometry, vocab, config, report: Report, me
             out.append(f'<h{level}{ident}>{label}{title}</h{level}>')
             report.add('headings', {'level': level, 'page': block.page, 'text': (block.label + ' ' if block.label else '') + re.sub('<[^>]+>', '', title)})
             continue
+        if block.kind == 'verse':
+            left = min(l.left - left_edge(geometry, l.page) for l in block.lines)
+            stanzas, previous = [[]], None
+            for line in block.lines:
+                if previous is not None and previous.page == line.page and line.top - previous.top > geometry['pitch'] * 1.3:
+                    stanzas.append([])
+                previous = line
+                deep = round((line.left - left_edge(geometry, line.page) - left) / geometry['indent'])
+                stanzas[-1].append('\u2003' * min(deep, 6) + runs_to_html(assemble([line], vocab, config, report)).strip())
+            body = ''.join(f'<p>{"<br />".join(stanza)}</p>' for stanza in stanzas if stanza)
+            if 'epigraph' in block.css:
+                body, upright = plain_italics(body)
+                block.css += upright
+            out.append(f'<div class="{block.css}" data-custom-style="{block.style}">{body}</div>')
+            continue
         runs = assemble(block.lines, vocab, config, report)
         body = rejoin_split_words(runs_to_html(runs), vocab.reference, report)
         if not body:
             continue
+        if block.css == 'epigraph':
+            body, upright = plain_italics(body)
+            block.css += upright
         if block.kind == 'li':
             if block.list_kind == 'hanging':
                 css, style = ('hanging-sub', 'Hanging Subentry') if block.list_sub else ('hanging', 'Hanging Entry')
@@ -2174,6 +2695,8 @@ def render(blocks, notes, all_lines, geometry, vocab, config, report: Report, me
             if block.list_last:
                 out.append('</ul>' if block.list_kind == 'ul' else '</ol>')
             continue
+        if block.kind == 'p' and any(r.dropcap for r in block.lines[0].runs):
+            block.css, block.style = 'opening', 'First Paragraph'      # the stylesheet draws the large initial
         if block.kind == 'quote':
             out.append(f'<blockquote><p>{body}</p></blockquote>')
         elif block.kind == 'centered':
@@ -2185,6 +2708,9 @@ def render(blocks, notes, all_lines, geometry, vocab, config, report: Report, me
     if in_front:
         out.append('</div>')
     emit_notes()
+    for note in stray:       # no chapter to put them in: never dropped
+        runs = assemble([l for p in note.lines for l in p], vocab, config, report)
+        out.append(f'<div class="orphan-note" data-custom-style="Front Matter"><p>[{html.escape(note.label)}] {runs_to_html(runs)}</p></div>')
     out.append('</body>\n</html>\n')
     text = '\n'.join(out)
     text = re.sub(r'</blockquote>\n<blockquote>', '\n', text)
@@ -2192,6 +2718,23 @@ def render(blocks, notes, all_lines, geometry, vocab, config, report: Report, me
 
 
 # --------------------------------------------------------------------------
+
+def plain_italics(body: str) -> tuple[str, str]:
+    """An epigraph is italic by its style; one printed upright says so in its class."""
+    italic = sum(len(re.sub(r'<[^>]+>', '', x)) for x in re.findall(r'<i>(.*?)</i>', body, flags=re.S))
+    if italic > len(re.sub(r'<[^>]+>', '', body)) * 0.5:
+        return re.sub(r'</?i>', '', body), ''
+    return body, ' upright'
+
+
+def plain_headings(text: str) -> str:
+    """When the headings of a level are all printed in italics, that is their style, not markup."""
+    for level in '1234':
+        found = re.findall(rf'<h{level}[^>]*>(?:<span class="chapter-label">.*?</span><br />)?(.*?)</h{level}>', text, flags=re.S)
+        if sum(bool(re.fullmatch(r'\W*<i>.*</i>\W*', x.strip(), flags=re.S)) for x in found) > len(found) * 0.6:
+            text = re.sub(rf'<h{level}[^>]*>.*?</h{level}>', lambda m: re.sub(r'</?i>', '', m[0]), text, flags=re.S)
+    return text
+
 
 def join_caps_titles(text: str, report: Report) -> str:
     """A wrapped title set in body type comes out as loose blocks after its "Chapter 3" label."""
@@ -2232,12 +2775,35 @@ def finish_html(text: str, config: dict, report: Report) -> str:
     text = re.sub(r'([^\W\d_])-(</i>)?</p></div>\n<div class="(?:bibliography|index|index-sub|hanging)"[^>]*><p>(<i>)?(?=[a-zà-ÿ])', rejoin, text)
     if config['chapter_title_caps']:
         text = join_caps_titles(text, report)
-    text = re.sub(r'———(?:\s|-)*(?=\S)', '——— ', text)     # a rule standing for a repeated author
+    text = plain_headings(text)
+    text = re.sub(r'(?<=>)———(?:\s|-)*(?=\S)', '——— ', text)     # a rule standing for a repeated author
+    # ONE, APPENDIX II over a title: real letters, which the stylesheet sets as it likes
+    text = re.sub(r'(<span class="chapter-label">)([^\W\d_]{3,})((?: [IVXLC]+)?</span><br />)',
+                  lambda m: m[1] + (m[2].capitalize() if m[2].isupper() and not re.fullmatch('[IVXLC]+', m[2]) else m[2]) + m[3], text)
     for old, new in config['replacements']:
         if old not in text:
             report.add('replacements_unused', old)
         text = text.replace(old, new)
-    return text
+    if config['page_anchors']:
+        text = link_index(text, config, report)
+    text = re.sub(r'(?<![\d.])\.(?: \.){2,3}(?![\d.])', lambda m: m[0].replace(' ', '\u00a0'), text)      # . . . never parted at a line end
+    return index_gaps(text)
+
+
+def index_gaps(text: str) -> str:
+    """An index without letter headings leaves a space where the letter changes; so does ours."""
+    if '<div class="index-letter"' in text:
+        return text
+    last = None
+
+    def entry(m: re.Match) -> str:
+        nonlocal last
+        letters = re.sub(r'[\W\d_]', '', unicodedata.normalize('NFD', html.unescape(re.sub(r'<[^>]+>', '', m[2]))))
+        first = letters[:1].casefold()
+        changed = last is not None and first != last
+        last = first or last
+        return m[1].replace('class="index"', 'class="index index-gap"') + m[2] if changed else m[0]
+    return re.sub(r'(<div class="index"[^>]*><p>)(.*?</p>)', entry, text, flags=re.S)
 
 
 def main() -> None:
@@ -2303,6 +2869,9 @@ def main() -> None:
               'each sheet is read left half, then right half; if the halves are in printing order, '
               'split and reorder the pages first (see SKILL.md)')
     classify(all_lines, pages, geometry, config, report)
+    config['_spaced_dashes'] = spaced_dashes(all_lines)
+    if config['page_anchors']:
+        config['_page_labels'] = printed_pages(all_lines, config, report)
     mixed_script_words(all_lines, report)
     toc_pages = detect_toc_pages(all_lines, config, geometry)
     report.set('toc_pages_skipped', sorted(toc_pages))
@@ -2323,6 +2892,8 @@ def main() -> None:
             for line in lines:
                 if line.kind == 'note':
                     line.kind = 'body'
+    back_notes = collect_endnotes(all_lines, geometry, config, report) if config['endnote_pages'] else []
+    geometry['endnotes'] = bool(back_notes)
     notes = collect_notes(all_lines, geometry, report)
     vocab = Vocabulary(all_lines, reference)
     images = {}
@@ -2334,7 +2905,7 @@ def main() -> None:
     for number, info in pages.items():
         area = info['width'] * info['height']
         text_chars = sum(len(l.text.strip()) for l in all_lines.get(number, [])
-                         if l.kind not in ('margin', 'note') and l.size == geometry['body_size'])
+                         if l.kind not in ('margin', 'note', 'endnote') and l.size == geometry['body_size'])
         for image in info['images']:
             share = image['width'] * image['height'] / area
             name = Path(image['src']).name
@@ -2357,8 +2928,12 @@ def main() -> None:
     outline_active = anchor_outline(outline, all_lines, config, report)
     blocks = build_blocks(all_lines, geometry, config, report, images, outline_active)
     demote_display_headings(blocks, all_lines, geometry, report, title, outline_active)
+    stray: list[Note] = []
+    if back_notes:
+        stray = link_endnotes(blocks, back_notes, notes, report)
+        notes += back_notes
     media_rel = Path(os.path.relpath(args.media.resolve(), args.out.resolve().parent)).as_posix() if args.media else None
-    html_text = render(blocks, notes, all_lines, geometry, vocab, config, report, media_rel, pages)
+    html_text = render(blocks, notes, all_lines, geometry, vocab, config, report, media_rel, pages, stray)
 
     html_text = finish_html(html_text, config, report)
     args.out.write_text(html_text, encoding='utf-8')
@@ -2391,6 +2966,9 @@ def main() -> None:
     problems = data.get('note_problems', [])
     if problems:
         print(f'  {len(problems)} note problem(s); first: {problems[0]}')
+        unmatched = sum('has no note' in p.get('problem', '') for p in problems)
+        if unmatched >= 10 and not config['endnote_pages']:
+            print(f'  {unmatched} markers have no note: if the notes are printed at the end of the book, list their PDF pages in "endnote_pages"')
     if data['hyphen_guessed']:
         print(f'  {len(data["hyphen_guessed"])} line-end hyphen(s) removed without evidence; review hyphen_guessed')
 

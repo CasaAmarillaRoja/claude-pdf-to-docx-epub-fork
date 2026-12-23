@@ -234,7 +234,8 @@ def main() -> None:
     facts.append(f'{len(refs)} footnote reference(s), {len(notes)} footnote(s), {custom} custom mark(s), '
                  f'{sections} section(s)')
 
-    bookmarks = {b.get(w('name')) for b in document.iter(w('bookmarkStart'))}
+    # a printed page can begin inside a note, so its bookmark is in the notes part
+    bookmarks = {b.get(w('name')) for part in (document, footnotes) if part is not None for b in part.iter(w('bookmarkStart'))}
     for link in document.iter(w('hyperlink')):
         anchor = link.get(w('anchor'))
         if anchor and anchor not in bookmarks:
